@@ -1,0 +1,4 @@
+[target.aarch64-linux-android]
+linker = "/home/fev/Android/Sdk/ndk/27.1.12297006/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+ar = "/home/fev/Android/Sdk/ndk/27.1.12297006/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+rustflags = ["-C", "target-feature=+neon"]
