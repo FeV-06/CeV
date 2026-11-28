@@ -1,0 +1,261 @@
+# CeV
+
+Ultra-low-latency remote trackpad, keyboard, gyro air-mouse, media controller, and Niri compositor deck for **Arch Linux + Niri** and **Android**.
+
+CeV pairs a zero-allocation Rust binary protocol (`0xC2` ChaCha20-Poly1305 AEAD over unbuffered UDP + `TCP_NODELAY`) with direct Linux `/dev/uinput` kernel injection and `$NIRI_SOCKET` IPC on the desktop, and an unbuffered 240Hz+ multi-touch + gyro Jetpack Compose client on Android.
+
+---
+
+## Features
+
+- **240Hz+ Unbuffered Trackpad:** Sub-pixel Q12.4 pointer motion, 1-finger tap (`LMB`), double-tap-and-hold drag, 2-finger tap (`RMB`), 2-finger smooth scroll (`REL_WHEEL_HI_RES`), 2-finger pinch-to-zoom, 3-finger left/right column focus, and an inline sensitivity drawer.
+- **Gyro Air-Mouse:** Centers the cursor on the focused Niri monitor whenever `GYRO` activates, tracks device orientation at 125Hz, and turns 1-finger trackpad drags into vertical scroll while active.
+- **Full Keyboard + Live IME Bridge:** Tactile QWERTY + F1–F12 / Media row, sticky `SUPER` / `CTRL` / `ALT` / `SHIFT` modifiers (tap to latch, double-tap to lock `*`), and an Android IME bar (`LIVE` / `LINE`) with a tappable cursor and `PULL` / `SYNC` for GUI text fields.
+- **Niri Compositor Deck & Media Strip:** Live workspace strip, focused window readout, Focus/Move D-pads, column/window sizing, display rotation (`0°` / `90°` / `180°` / `270°` / `Cycle`), screenshots, monitor power, PipeWire volume (`0–150%`) + mute + mic mute, MPRIS playback controls, and custom macros from `~/.config/cev/config.toml`.
+- **Offline QR & PIN Pairing:** Scan the terminal QR code locally with CameraX + ZXing (no Google Play Services required), pair over LAN auto-discovery with a 6-digit X25519 PIN, or connect over USB (`adb reverse`).
+- **Demand-Driven Battery Optimization:** 30-second foreground and background-grace idle disconnect, automatic wake-and-replay of your tap/gesture on reconnect, adaptive 120Hz boost only during active touch/gyro, and Obsidian Studio (`#0C0A09`) + AMOLED Stealth (`#000000`) themes.
+
+---
+
+## Requirements
+
+### Desktop (Arch Linux + Niri)
+
+- **OS & Compositor:** Arch Linux running `niri` (`$NIRI_SOCKET` active)
+- **Required runtime packages:** `niri`, `wl-clipboard`, `wireplumber`, `playerctl`, `libpulse`
+- **Build dependencies (if building from source):** `rust`, `cargo`
+- **Optional packages:**
+  - `android-tools` — USB `adb reverse` tunnel mode (`--auto-adb`)
+  - `wtype` — non-ASCII Unicode typing fallback
+  - `firewalld` — if you manage LAN firewall rules with `firewalld`
+
+### Phone (Android)
+
+- Android 8.0+ (`minSdk 26`, `arm64-v8a`)
+- Camera permission (optional, only needed for QR pairing; PIN, LAN discovery, USB ADB, and `cev://` URI paste work without it)
+
+---
+
+## Clean Arch Linux Install Guide
+
+Follow these steps on a fresh Arch Linux + Niri installation.
+
+### 1. Install Desktop Dependencies
+
+```bash
+sudo pacman -S --needed niri wl-clipboard wireplumber playerctl libpulse rust cargo
+```
+
+Optional tools (recommended for USB mode and Unicode fallback):
+
+```bash
+sudo pacman -S --needed android-tools wtype
+```
+
+### 2. Clone and Build `cevd`
+
+```bash
+git clone https://github.com/FeV-06/CeV.git
+cd CeV
+cargo build --release -p cevd
+```
+
+Install the daemon binary into `~/.local/bin` (make sure `~/.local/bin` is in your `PATH`) or `/usr/local/bin`:
+
+```bash
+install -Dm755 target/release/cevd ~/.local/bin/cevd
+```
+
+> **AUR / `makepkg` packaging:** Arch packaging files (`PKGBUILD`, `cev.install`, udev rule, `modules-load.d` drop-in, and `cevd.service`) live under `packaging/arch/`. Once the repository is public or mirrored, `yay -S cev` / `paru -S cev` installs `/usr/bin/cevd`, `/usr/lib/systemd/user/cevd.service`, and the `/dev/uinput` rules automatically.
+
+### 3. Enable Unprivileged `/dev/uinput` Access
+
+On a clean Arch install, `/dev/uinput` is either not loaded yet or restricted to `root`. Install the included `modules-load.d` and `udev` rules so your user can create virtual input devices without running `cevd` as root:
+
+```bash
+sudo install -Dm644 packaging/arch/cev-uinput.conf /etc/modules-load.d/cev-uinput.conf
+sudo install -Dm644 packaging/arch/70-cev-uinput.rules /etc/udev/rules.d/70-cev-uinput.rules
+sudo modprobe uinput
+sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
+```
+
+If you also want access outside an active local seat (for example over SSH), add your user to the `input` group and log out/in:
+
+```bash
+sudo usermod -aG input "$USER"
+```
+
+### 4. Open Firewall Ports (Wi-Fi LAN Mode)
+
+If `firewalld` is active on your machine, open CeV's transport (`49152/tcp`, `49152/udp`) and LAN discovery (`49153/udp`) ports:
+
+```bash
+sudo firewall-cmd --add-port=49152/tcp --add-port=49152/udp --add-port=49153/udp --permanent
+sudo firewall-cmd --reload
+```
+
+*(If you only plan to use USB `adb reverse`, you can skip this step — USB mode tunnels over `127.0.0.1`.)*
+
+### 5. Run Guided Setup Inside Niri
+
+Inside your running Niri session, run:
+
+```bash
+cevd setup
+```
+
+`cevd setup` verifies:
+1. `/dev/uinput` read/write access
+2. `$NIRI_SOCKET` IPC connectivity
+3. Required desktop tools (`wl-paste`, `wl-copy`, `wpctl`, `playerctl`, `pactl`) and optional tools (`adb`, `wtype`)
+4. `firewalld` port status
+5. Enables and starts `cevd.service` (`systemd --user`, with `--auto-adb` enabled)
+6. Prints your pairing **QR code**, **`cev://` URI**, and **6-digit PIN**
+
+To run a non-mutating diagnostic check anytime:
+
+```bash
+cevd setup --check
+```
+
+---
+
+## Android App Setup
+
+### 1. Install the APK
+
+Download the latest `CeV-*.apk` from **GitHub Releases** and install it on your Android phone (or install via ADB from a local build):
+
+```bash
+adb install -r dist/CeV-0.2.0.apk
+```
+
+### 2. Complete the 4-Step Onboarding Wizard
+
+1. **01 DESKTOP:** Confirms desktop setup (`cevd setup`).
+2. **02 LINK:** Pair using any of four methods:
+   - **Scan Pairing QR:** Tap `SCAN PAIRING QR` and point your camera at the QR printed by `cevd setup` or `cevd pair`. CeV automatically picks the IP matching your phone's Wi-Fi subnet and stores fallback IPs.
+   - **LAN Auto-Discovery + PIN:** Tap your discovered desktop host and enter the 6-digit PIN shown in the terminal.
+   - **USB Cable (`adb reverse`):** Plug in via USB with USB Debugging enabled (`cevd.service` auto-forwards `tcp:49152`), then tap **USB ADB Tunnel** (`127.0.0.1:49152`).
+   - **Paste `cev://` URI:** Paste the URI printed by `cevd setup` / `cevd pair`.
+3. **03 DEVICE:**
+   - Allow **Keep-Alive Notification** (Android 13+) so brief app switches stay connected during the 30s grace window.
+   - Set **Battery Optimization** to **Unrestricted** (especially on HyperOS/MIUI) so the OS does not throttle Wi-Fi latency while active.
+   - Choose **Obsidian Studio** (`#0C0A09`) or **AMOLED Stealth** (`#000000`) and toggle haptics.
+4. **04 CONTROL:** Test live cursor movement, `CENTER CURSOR`, and `TEST OVERVIEW` directly from the onboarding pad.
+
+> **HyperOS / MIUI note:** HyperOS intercepts simultaneous 3-finger vertical swipes at the OS level for screenshots. Toggle the **`NIRI`** pill on the trackpad for 1-finger Niri workspace/column swipes, or disable *"Slide 3 fingers down to take a screenshot"* in HyperOS settings.
+
+---
+
+## Controls & Gestures
+
+### Trackpad Tab
+
+| Gesture / Control | Action |
+|---|---|
+| 1-finger drag | Move cursor |
+| 1-finger tap | Left click (`LMB`) |
+| Double-tap & hold | Drag lock (text selection / window drag) |
+| 2-finger tap | Right click (`RMB`) |
+| 2-finger drag | Smooth vertical & horizontal scroll |
+| 2-finger pinch out / in | Zoom in / out (`Ctrl` + hi-res wheel) |
+| 3-finger tap | Middle click (`MMB`) |
+| 3-finger swipe left / right | Focus column right / left in Niri |
+| `NIRI` pill | Toggle 1-finger Niri swipe mode (L/R columns, U/D workspaces, tap Overview) + quick-nav strip |
+| `GYRO` pill | Toggle gyro air-mouse (centers cursor on focused monitor + 1-finger vertical scroll) |
+| `1F SCR` button | Lock 1-finger vertical scroll |
+| Sensitivity pill (`1.35x`) | Open inline Pointer / Scroll / Gyro sliders + `ACCEL`, `NAT SCROLL`, `HAPTICS` |
+
+### Keyboard & Live IME Bridge
+
+- **Sticky Modifiers (`SUPER`, `CTRL`, `ALT`, `SHIFT`):** Tap once to latch for the next key (works with both the in-app keyboard and Android's system IME/Gboard); double-tap to lock (`*`).
+- **`LIVE` / `LINE` Bar:** `LIVE` streams keystrokes immediately with a tappable inline cursor; `LINE` lets you compose/swipe a full phrase before sending.
+- **`PULL` / `SYNC`:** Pulls text from the focused desktop GUI text box via `wl-clipboard` (safely blocked on terminal emulators so `Ctrl+C` is never sent to a shell).
+
+### Niri & Media Deck
+
+- **Top HUD:** Connection status pill (tap to open Link & Tuning sheet), Media strip toggle, AMOLED toggle, Phone orientation lock (`Auto` / `L` / `P`), `OVW` (Niri Overview), `REL` (panic release all held keys/buttons), and live Niri workspace strip.
+- **Niri & Media Tab:** Focus/Move D-pads, column/window sizing, display rotation (`0°` / `90°` / `180°` / `270°` / `Cycle`), screenshots, monitor power, PipeWire volume (`0–150%`) + mute + mic mute, MPRIS playback controls, and custom macros.
+- **Quick Settings Tile:** Add **CeV Remote** to Android Quick Settings for one-tap launch and connection status.
+
+---
+
+## Configuration & CLI
+
+### Desktop Config (`~/.config/cev/config.toml`)
+
+Created automatically on first run. You can customize ports, sensitivity, `natural_scroll`, and custom macros (`niri`, `combo`, `spawn_sh`, `text`):
+
+```toml
+port = 49152
+discovery_port = 49153
+discoverable = true
+mouse_sensitivity = 1.0
+scroll_sensitivity = 1.0
+natural_scroll = false
+
+[[macros]]
+name = "term"
+label = "Terminal"
+kind = "spawn_sh"
+cmd = "alacritty"
+```
+
+The persistent 256-bit pre-shared key is stored at `~/.config/cev/key` (`0600`).
+
+### `cevd` Commands
+
+```bash
+cevd setup [--check] [--no-pair] [--yes] [--port PORT] [--no-auto-adb]
+cevd serve [--port PORT] [--pair] [--adb] [--auto-adb] [--no-discovery]
+cevd pair [--rotate]
+cevd adb [--port PORT]
+cevd install-service [--port PORT] [--no-auto-adb] [--no-start]
+cevd uninstall-service
+cevd status
+cevd test-input
+cevd --version
+```
+
+---
+
+## Building from Source
+
+### Desktop Daemon Only
+
+```bash
+cargo test --workspace
+cargo build --release -p cevd
+```
+
+### Full Build (Desktop Daemon + Android JNI `.so` + Release APK)
+
+Requires:
+- Rust toolchain with `aarch64-linux-android` target (`rustup target add aarch64-linux-android`)
+- Android SDK (`compileSdk 35`, `ANDROID_HOME` set) and NDK `27.1.12297006` (configured in `.cargo/config.toml`)
+- JDK 21
+
+```bash
+./scripts/build-all.sh
+```
+
+Outputs:
+- `dist/cevd` — stripped Linux daemon binary
+- `dist/CeV-0.2.0.apk` — R8-minified `arm64-v8a` Android APK
+
+---
+
+## Troubleshooting
+
+- **`/dev/uinput: permission denied` or missing:** Ensure `uinput` is loaded (`sudo modprobe uinput`) and `70-cev-uinput.rules` is installed and triggered (`sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput`).
+- **`Niri IPC: $NIRI_SOCKET not found`:** Run `cevd setup` and `cevd.service` inside your graphical Niri session (`systemctl --user import-environment` / `graphical-session.target`).
+- **Phone cannot discover desktop on Wi-Fi:** Open `49152/tcp`, `49152/udp`, and `49153/udp` in `firewalld`, or scan the QR code / connect over USB (`adb reverse`).
+- **UDP blocked on a strict network:** CeV automatically detects unanswered UDP probes after 3 seconds, falls back to `TCP_NODELAY`, and auto-recovers if UDP opens up.
+- **Updating a running `cevd` binary:** Stage atomically (`cp dist/cevd ~/.local/bin/cevd.new && mv ~/.local/bin/cevd.new ~/.local/bin/cevd`) and run `systemctl --user restart cevd.service`.
+
+---
+
+## License
+
+[MIT](LICENSE)

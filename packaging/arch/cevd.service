@@ -1,0 +1,13 @@
+[Unit]
+Description=CeV Remote Input & Niri Daemon
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/cevd serve --port 49152 --auto-adb
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

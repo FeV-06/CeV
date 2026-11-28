@@ -1,0 +1,13 @@
+post_install() {
+    udevadm control --reload-rules >/dev/null 2>&1 || true
+    udevadm trigger /dev/uinput >/dev/null 2>&1 || true
+    echo "==> CeV installed. Inside your Niri session, run:"
+    echo "    cevd setup"
+    echo "    (verifies /dev/uinput & firewalld, enables cevd.service, and shows pairing QR/PIN)"
+}
+
+post_upgrade() {
+    udevadm control --reload-rules >/dev/null 2>&1 || true
+    echo "==> If cevd.service is running, restart it:"
+    echo "    systemctl --user restart cevd.service"
+}

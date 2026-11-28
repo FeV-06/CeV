@@ -1,0 +1,48 @@
+# Maintainer: FeV
+pkgname=cev
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Ultra-low-latency remote trackpad, keyboard, gyro air-mouse, and Niri deck daemon"
+arch=('x86_64' 'aarch64')
+url="https://github.com/FeV-06/CeV"
+license=('MIT')
+depends=('niri' 'wl-clipboard' 'wireplumber' 'playerctl' 'libpulse')
+makedepends=('cargo' 'rust')
+optdepends=(
+    'android-tools: USB adb reverse tunnel support'
+    'wtype: non-ASCII Unicode typing fallback'
+    'firewalld: LAN port management'
+)
+install=cev.install
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "CeV-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "CeV-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release -p cevd
+}
+
+check() {
+    cd "CeV-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo test --frozen -p cev-proto
+}
+
+package() {
+    cd "CeV-$pkgver"
+    install -Dm755 "target/release/cevd" "$pkgdir/usr/bin/cevd"
+    install -Dm644 "packaging/arch/cevd.service" "$pkgdir/usr/lib/systemd/user/cevd.service"
+    install -Dm644 "packaging/arch/70-cev-uinput.rules" "$pkgdir/usr/lib/udev/rules.d/70-cev-uinput.rules"
+    install -Dm644 "packaging/arch/cev-uinput.conf" "$pkgdir/usr/lib/modules-load.d/cev-uinput.conf"
+    install -Dm644 "README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
