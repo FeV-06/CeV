@@ -635,6 +635,21 @@ mod tests {
                 arg_i32: 0,
                 arg_str: "cycle",
             },
+            Frame::NiriAction {
+                action: NiriActionId::ToggleSpecialWorkspace,
+                arg_i32: 0,
+                arg_str: "scratch",
+            },
+            Frame::NiriAction {
+                action: NiriActionId::PinWindow,
+                arg_i32: 0,
+                arg_str: "",
+            },
+            Frame::NiriAction {
+                action: NiriActionId::ToggleSplit,
+                arg_i32: 0,
+                arg_str: "",
+            },
             Frame::CenterCursor,
             Frame::PullText,
             Frame::TextSync {

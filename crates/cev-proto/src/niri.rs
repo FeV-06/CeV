@@ -85,7 +85,16 @@ pub enum NiriActionId {
     LoadConfigFile = 118,
     SpawnSh = 119,
     OutputTransform = 120,
+
+    ToggleSpecialWorkspace = 121,
+    MoveToSpecialWorkspace = 122,
+    PinWindow = 123,
+    CycleNextWindow = 124,
+    CyclePrevWindow = 125,
+    ToggleSplit = 126,
 }
+
+pub type WmActionId = NiriActionId;
 
 impl NiriActionId {
     pub const fn from_u16(v: u16) -> Option<Self> {
@@ -168,6 +177,12 @@ impl NiriActionId {
             118 => Some(Self::LoadConfigFile),
             119 => Some(Self::SpawnSh),
             120 => Some(Self::OutputTransform),
+            121 => Some(Self::ToggleSpecialWorkspace),
+            122 => Some(Self::MoveToSpecialWorkspace),
+            123 => Some(Self::PinWindow),
+            124 => Some(Self::CycleNextWindow),
+            125 => Some(Self::CyclePrevWindow),
+            126 => Some(Self::ToggleSplit),
             _ => None,
         }
     }
