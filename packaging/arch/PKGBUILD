@@ -7,7 +7,7 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/FeV-06/CeV"
 license=('MIT')
 depends=('wl-clipboard' 'wireplumber' 'playerctl' 'libpulse')
-makedepends=('cargo' 'rust')
+makedepends=('cargo')
 optdepends=(
     'niri: Niri compositor IPC & workspace deck'
     'hyprland: Hyprland compositor IPC & workspace deck'

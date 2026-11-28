@@ -21,15 +21,15 @@ CeV pairs a zero-allocation Rust binary protocol (`0xC2` ChaCha20-Poly1305 AEAD 
 
 ### Desktop (Arch Linux + Niri / Hyprland)
 
-- **OS & Compositor:** Arch Linux running `niri` (`$NIRI_SOCKET`) or `hyprland` (`$HYPRLAND_INSTANCE_SIGNATURE`, supports both Hyprland 0.56+ Lua `hl.dsp.*` and legacy `.conf` dispatchers; other Wayland compositors still work in `/dev/uinput` mouse/keyboard mode)
+- **OS & Compositor:** Arch Linux running `niri` (`$NIRI_SOCKET`) or `hyprland` (`$HYPRLAND_INSTANCE_SIGNATURE`, supports both Hyprland 0.56+ Lua `hl.dsp.*` and legacy `.conf` dispatchers, including Caelestia and Ryoku; other Wayland compositors still work in `/dev/uinput` mouse/keyboard mode)
 - **Required runtime packages:** `wl-clipboard`, `wireplumber`, `playerctl`, `libpulse`
 - **Compositor (pick one):** `niri` or `hyprland`
-- **Build dependencies (if building from source):** `rust`, `cargo`
+- **Build dependencies (if building from source):** `rustup` (recommended; provides `cargo` + `rustc` and supports Android cross-compilation) or `rust` (desktop-only; conflicts with `rustup`)
 - **Optional packages:**
   - `android-tools` — USB `adb reverse` tunnel mode (`--auto-adb`)
   - `wtype` — non-ASCII Unicode typing fallback
-  - `ryoku-cmd-ryoshot` / `hyprshot` / `grimblast` / `grim` — screenshot capture on Hyprland
-  - `firewalld` — if you manage LAN firewall rules with `firewalld`
+  - `caelestia` / `ryoku-cmd-ryoshot` / `hyprshot` / `grimblast` / `grim` — screenshot capture on Hyprland
+  - `firewalld` or `ufw` — if you manage LAN firewall rules
 
 ### Phone (Android)
 
@@ -40,14 +40,26 @@ CeV pairs a zero-allocation Rust binary protocol (`0xC2` ChaCha20-Poly1305 AEAD 
 
 ## Clean Arch Linux Install Guide
 
-Follow these steps on a fresh Arch Linux + Niri or Hyprland installation.
+Follow these steps on a fresh Arch Linux + Hyprland (vanilla, Caelestia, or Ryoku) or Niri installation.
 
 ### 1. Install Desktop Dependencies
 
+Install the runtime tools first:
+
 ```bash
-sudo pacman -S --needed wl-clipboard wireplumber playerctl libpulse rust cargo
-# Plus your compositor if not already installed: niri or hyprland
+sudo pacman -S --needed wl-clipboard wireplumber playerctl libpulse
+# Plus your compositor if not already installed: hyprland or niri
 ```
+
+Install the Rust toolchain (`rustup` is recommended because it supports both `cevd` and Android `aarch64-linux-android` builds; on Arch, `rustup` and `rust` conflict with each other):
+
+```bash
+# Recommended (if you don't already have `rust` installed):
+sudo pacman -S --needed rustup
+rustup default stable
+```
+
+*(If you already have Arch's `rust` package installed and only want to build `cevd`, skip `rustup` — `rust` already provides `cargo`.)*
 
 Optional tools (recommended for USB mode, Unicode fallback, and Hyprland screenshots):
 
@@ -55,19 +67,28 @@ Optional tools (recommended for USB mode, Unicode fallback, and Hyprland screens
 sudo pacman -S --needed android-tools wtype grim
 ```
 
-### 2. Clone and Build `cevd`
+### 2. Clone, Build, and Install `cevd`
 
 ```bash
 git clone https://github.com/FeV-06/CeV.git
 cd CeV
 cargo build --release -p cevd
+sudo install -Dm755 target/release/cevd /usr/local/bin/cevd
 ```
 
-Install the daemon binary into `~/.local/bin` (make sure `~/.local/bin` is in your `PATH`) or `/usr/local/bin`:
+Installing to `/usr/local/bin/cevd` puts `cevd` in `$PATH` immediately across all shells and `systemd --user` on a clean Arch install.
+
+<details>
+<summary>Rootless alternative (~/.local/bin/cevd)</summary>
+
+On a fresh Arch install, `~/.local/bin` is not in `$PATH` by default. If you prefer installing without `sudo`:
 
 ```bash
 install -Dm755 target/release/cevd ~/.local/bin/cevd
+export PATH="$HOME/.local/bin:$PATH"   # add this line to ~/.bashrc or ~/.zshrc
 ```
+
+</details>
 
 > **AUR / `makepkg` packaging:** Arch packaging files (`PKGBUILD`, `cev.install`, udev rule, `modules-load.d` drop-in, and `cevd.service`) live under `packaging/arch/`. Once the repository is public or mirrored, `yay -S cev` / `paru -S cev` installs `/usr/bin/cevd`, `/usr/lib/systemd/user/cevd.service`, and the `/dev/uinput` rules automatically.
 
@@ -82,7 +103,7 @@ sudo modprobe uinput
 sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
 ```
 
-If you also want access outside an active local seat (for example over SSH), add your user to the `input` group and log out/in:
+To also enable physical keyboard/mouse desync detection (`/dev/input/event*`) and non-seat `/dev/uinput` access, add your user to the `input` group and log out/in:
 
 ```bash
 sudo usermod -aG input "$USER"
@@ -97,11 +118,17 @@ sudo firewall-cmd --add-port=49152/tcp --add-port=49152/udp --add-port=49153/udp
 sudo firewall-cmd --reload
 ```
 
+If you use `ufw` instead:
+
+```bash
+sudo ufw allow 49152/tcp && sudo ufw allow 49152/udp && sudo ufw allow 49153/udp
+```
+
 *(If you only plan to use USB `adb reverse`, you can skip this step — USB mode tunnels over `127.0.0.1`.)*
 
 ### 5. Run Guided Setup Inside Niri or Hyprland
 
-Inside your running Niri or Hyprland session, run:
+Inside your running Hyprland or Niri session, run:
 
 ```bash
 cevd setup
@@ -112,7 +139,7 @@ cevd setup
 2. Compositor IPC (`$NIRI_SOCKET` or Hyprland `.socket.sock` in Lua/conf mode)
 3. Required desktop tools (`wl-paste`, `wl-copy`, `wpctl`, `playerctl`, `pactl`) and optional tools (`adb`, `wtype`)
 4. `firewalld` port status
-5. Enables and starts `cevd.service` (`systemd --user`, with `--auto-adb` enabled)
+5. Imports session env vars (`WAYLAND_DISPLAY`, `HYPRLAND_INSTANCE_SIGNATURE`, `NIRI_SOCKET`) into `systemd --user`, enables and starts `cevd.service` (`--auto-adb` enabled)
 6. Prints your pairing **QR code**, **`cev://` URI**, and **6-digit PIN**
 
 To run a non-mutating diagnostic check anytime:
@@ -178,7 +205,7 @@ adb install -r dist/CeV-0.2.0.apk
 
 ### Compositor & Media Deck (`NIRI & MEDIA` / `HYPR & MEDIA`)
 
-- **Top HUD:** Connection status pill (tap to open Link & Tuning sheet), Media strip toggle, AMOLED toggle, Phone orientation lock (`Auto` / `L` / `P`), `OVW` (Niri Overview, or `ryoku:overview` / `hyprexpo` / `special:scratch` on Hyprland), `REL` (panic release all held keys/buttons), and live workspace strip.
+- **Top HUD:** Connection status pill (tap to open Link & Tuning sheet), Media strip toggle, AMOLED toggle, Phone orientation lock (`Auto` / `L` / `P`), `OVW` (Niri Overview, or `ryoku:overview` / `caelestia:showall` / `hyprexpo` / `special:scratch` on Hyprland), `REL` (panic release all held keys/buttons), and live workspace strip.
 - **Deck Tab:** Focus/Move D-pads, layout/window sizing (`SPLIT`, `GROUP`, `PIN`, `SCRATCH` on Hyprland; `PRESET W`, `TABBED`, `EXPAND` on Niri), display rotation (`0°` / `90°` / `180°` / `270°` / `Cycle`), screenshots, monitor power (`DPMS`), PipeWire volume (`0–150%`) + mute + mic mute, MPRIS playback controls, and custom macros.
 - **Quick Settings Tile:** Add **CeV Remote** to Android Quick Settings for one-tap launch and connection status.
 
@@ -241,8 +268,8 @@ cargo build --release -p cevd
 ### Full Build (Desktop Daemon + Android JNI `.so` + Release APK)
 
 Requires:
-- Rust toolchain with `aarch64-linux-android` target (`rustup target add aarch64-linux-android`)
-- Android SDK (`compileSdk 35`, `ANDROID_HOME` set) and NDK `27.1.12297006` (configured in `.cargo/config.toml`)
+- `rustup` with the `aarch64-linux-android` target (`rustup target add aarch64-linux-android`)
+- Android SDK (`compileSdk 35`, `ANDROID_HOME` set) and NDK (`27.1.12297006` or newer under `$ANDROID_HOME/ndk/`, auto-detected by `scripts/build-rust-android.sh`)
 - JDK 21
 
 ```bash
@@ -257,11 +284,13 @@ Outputs:
 
 ## Troubleshooting
 
+- **`cevd: command not found`:** Install to `/usr/local/bin/cevd` (`sudo install -Dm755 target/release/cevd /usr/local/bin/cevd`), or if using `~/.local/bin/cevd`, add `export PATH="$HOME/.local/bin:$PATH"` to your shell rc and run `~/.local/bin/cevd setup`.
+- **`rust` and `rustup` are in conflict:** On Arch Linux, `rustup` provides `rust` and `cargo`. Use `sudo pacman -S --needed rustup && rustup default stable` (required for Android `aarch64-linux-android` builds), or keep your existing `rust` package if only building `cevd`.
 - **`/dev/uinput: permission denied` or missing:** Ensure `uinput` is loaded (`sudo modprobe uinput`) and `70-cev-uinput.rules` is installed and triggered (`sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput`).
 - **`Compositor IPC` not found (`$NIRI_SOCKET` / `$HYPRLAND_INSTANCE_SIGNATURE`):** Run `cevd setup` and `cevd.service` inside your graphical Niri or Hyprland session (`systemctl --user import-environment` / `graphical-session.target`). `cevd` also scans `$XDG_RUNTIME_DIR/niri.*.sock` and `$XDG_RUNTIME_DIR/hypr/*/.socket.sock` automatically.
-- **Phone cannot discover desktop on Wi-Fi:** Open `49152/tcp`, `49152/udp`, and `49153/udp` in `firewalld`, or scan the QR code / connect over USB (`adb reverse`).
+- **Phone cannot discover desktop on Wi-Fi:** Open `49152/tcp`, `49152/udp`, and `49153/udp` in `firewalld` or `ufw`, or scan the QR code / connect over USB (`adb reverse`).
 - **UDP blocked on a strict network:** CeV automatically detects unanswered UDP probes after 3 seconds, falls back to `TCP_NODELAY`, and auto-recovers if UDP opens up.
-- **Updating a running `cevd` binary:** Stage atomically (`cp dist/cevd ~/.local/bin/cevd.new && mv ~/.local/bin/cevd.new ~/.local/bin/cevd`) and run `systemctl --user restart cevd.service`.
+- **Updating a running `cevd` binary:** Stage atomically (`sudo install -Dm755 dist/cevd /usr/local/bin/cevd` or `cp dist/cevd ~/.local/bin/cevd.new && mv ~/.local/bin/cevd.new ~/.local/bin/cevd`) and run `systemctl --user restart cevd.service`.
 
 ---
 

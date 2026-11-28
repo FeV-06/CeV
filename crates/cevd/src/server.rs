@@ -16,7 +16,7 @@ use cev_proto::wire::{DISCOVERY_MAGIC, Frame};
 use cev_proto::{MAX_PACKET_SIZE, PROTO_VERSION};
 use serde::Serialize;
 
-use crate::compositor::{CompositorClient, spawn_compositor_watcher};
+use crate::compositor::{CompositorClient, detect_wayland_display, find_in_path, spawn_compositor_watcher};
 use crate::config::{CeVConfig, MacroAction, MacroDef, control_socket_path};
 use crate::input_watch::{spawn_physical_input_watcher, spawn_wayland_im_watcher};
 use crate::media::{execute_media_control, spawn_media_watcher};
@@ -245,11 +245,14 @@ impl SharedState {
                 if has_wtype {
                     let mut buf = [0u8; 4];
                     let s = ch.encode_utf8(&mut buf);
-                    if let Ok(st) = std::process::Command::new("wtype")
-                        .arg("--")
-                        .arg(s)
-                        .status()
-                    {
+                    let mut cmd = std::process::Command::new("wtype");
+                    cmd.arg("--").arg(s);
+                    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                        if let Some(disp) = detect_wayland_display() {
+                            cmd.env("WAYLAND_DISPLAY", disp);
+                        }
+                    }
+                    if let Ok(st) = cmd.status() {
                         used_wtype = st.success();
                     }
                 }
@@ -483,17 +486,32 @@ impl SharedState {
             return;
         }
 
-        let prev_clip = std::process::Command::new("wl-paste")
-            .arg("--no-newline")
+        let wayland_disp = if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            detect_wayland_display()
+        } else {
+            None
+        };
+
+        let mut paste_prev = std::process::Command::new("wl-paste");
+        paste_prev.arg("--no-newline");
+        if let Some(ref d) = wayland_disp {
+            paste_prev.env("WAYLAND_DISPLAY", d);
+        }
+        let prev_clip = paste_prev
             .output()
             .ok()
             .filter(|o| o.status.success())
             .map(|o| o.stdout);
 
-        let clear_ok = std::process::Command::new("wl-copy")
+        let mut clear_cmd = std::process::Command::new("wl-copy");
+        clear_cmd
             .arg("--clear")
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Some(ref d) = wayland_disp {
+            clear_cmd.env("WAYLAND_DISPLAY", d);
+        }
+        let clear_ok = clear_cmd
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -536,10 +554,12 @@ impl SharedState {
         let mut pulled = String::new();
         for _ in 0..10 {
             std::thread::sleep(Duration::from_millis(15));
-            if let Ok(out) = std::process::Command::new("wl-paste")
-                .arg("--no-newline")
-                .output()
-            {
+            let mut paste_cmd = std::process::Command::new("wl-paste");
+            paste_cmd.arg("--no-newline");
+            if let Some(ref d) = wayland_disp {
+                paste_cmd.env("WAYLAND_DISPLAY", d);
+            }
+            if let Ok(out) = paste_cmd.output() {
                 if out.status.success() {
                     pulled = String::from_utf8_lossy(&out.stdout).into_owned();
                     break;
@@ -554,12 +574,15 @@ impl SharedState {
         }
 
         if let Some(bytes) = prev_clip {
-            if let Ok(mut child) = std::process::Command::new("wl-copy")
+            let mut restore_cmd = std::process::Command::new("wl-copy");
+            restore_cmd
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
+                .stderr(std::process::Stdio::null());
+            if let Some(ref d) = wayland_disp {
+                restore_cmd.env("WAYLAND_DISPLAY", d);
+            }
+            if let Ok(mut child) = restore_cmd.spawn() {
                 if let Some(mut stdin) = child.stdin.take() {
                     let _ = stdin.write_all(&bytes);
                 }
@@ -603,13 +626,8 @@ pub fn is_terminal_app_id(app_id: &str) -> bool {
 }
 
 pub fn find_adb_bin() -> Option<std::path::PathBuf> {
-    if let Ok(out) = std::process::Command::new("which").arg("adb").output() {
-        if out.status.success() {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !p.is_empty() {
-                return Some(std::path::PathBuf::from(p));
-            }
-        }
+    if let Some(p) = find_in_path("adb") {
+        return Some(p);
     }
     if let Some(home) = std::env::var_os("HOME") {
         let sdk_adb = std::path::PathBuf::from(home).join("Android/Sdk/platform-tools/adb");

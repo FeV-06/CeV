@@ -64,8 +64,51 @@ impl Default for CeVConfig {
     }
 }
 
+fn pick_first_cmd(candidates: &[(&str, &str)], fallback: &str) -> String {
+    for &(bin, cmd) in candidates {
+        if crate::compositor::find_in_path(bin).is_some() {
+            return cmd.to_string();
+        }
+    }
+    fallback.to_string()
+}
+
 fn default_macros() -> Vec<MacroDef> {
-    vec![
+    let term_cmd = pick_first_cmd(
+        &[
+            ("ryoku-app", "ryoku-app terminal"),
+            ("kitty", "kitty"),
+            ("foot", "foot"),
+            ("alacritty", "alacritty"),
+            ("ghostty", "ghostty"),
+            ("wezterm", "wezterm"),
+            ("konsole", "konsole"),
+            ("gnome-terminal", "gnome-terminal"),
+        ],
+        "kitty",
+    );
+    let launcher_cmd = pick_first_cmd(
+        &[
+            ("ryoku-shell", "ryoku-shell launcher"),
+            ("caelestia", "caelestia shell drawers toggle launcher"),
+            ("fuzzel", "fuzzel"),
+            ("wofi", "wofi --show drun"),
+            ("rofi", "rofi -show drun"),
+            ("tofi-drun", "tofi-drun --drun-launch=true"),
+            ("walker", "walker"),
+        ],
+        "fuzzel",
+    );
+    let lock_cmd = pick_first_cmd(
+        &[
+            ("ryoku-shell", "ryoku-shell lock"),
+            ("caelestia", "caelestia shell lock lock"),
+            ("hyprlock", "hyprlock"),
+            ("swaylock", "swaylock"),
+        ],
+        "loginctl lock-session",
+    );
+    let mut macros = vec![
         MacroDef {
             name: "overview".into(),
             label: "Overview".into(),
@@ -77,24 +120,24 @@ fn default_macros() -> Vec<MacroDef> {
         MacroDef {
             name: "term".into(),
             label: "Terminal".into(),
-            action: MacroAction::SpawnSh {
-                cmd: "ryoku-app terminal".into(),
-            },
+            action: MacroAction::SpawnSh { cmd: term_cmd },
         },
         MacroDef {
             name: "launcher".into(),
             label: "Launcher".into(),
-            action: MacroAction::SpawnSh {
-                cmd: "ryoku-shell launcher".into(),
-            },
+            action: MacroAction::SpawnSh { cmd: launcher_cmd },
         },
-        MacroDef {
+    ];
+    if crate::compositor::find_in_path("ryoku-shell").is_some() {
+        macros.push(MacroDef {
             name: "clipboard".into(),
             label: "Clipboard".into(),
             action: MacroAction::SpawnSh {
                 cmd: "ryoku-shell clipboard".into(),
             },
-        },
+        });
+    }
+    macros.extend([
         MacroDef {
             name: "screenshot".into(),
             label: "Screenshot".into(),
@@ -195,11 +238,10 @@ fn default_macros() -> Vec<MacroDef> {
         MacroDef {
             name: "lock".into(),
             label: "Lock".into(),
-            action: MacroAction::SpawnSh {
-                cmd: "ryoku-shell lock".into(),
-            },
+            action: MacroAction::SpawnSh { cmd: lock_cmd },
         },
-    ]
+    ]);
+    macros
 }
 
 pub fn config_dir() -> PathBuf {

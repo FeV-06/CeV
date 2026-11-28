@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use cev_proto::niri::NiriActionId;
 use serde_json::Value;
 
+use crate::compositor::{detect_wayland_display, find_in_path};
 use crate::config::MacroDef;
 use crate::niri_ipc::{
     FocusedWindowInfo, MacroSummary, NiriSnapshot, WorkspaceInfo, pack_center_norm,
@@ -99,29 +100,28 @@ fn parse_hex_address(addr: &str) -> u64 {
 }
 
 fn command_exists(bin: &str) -> bool {
-    Command::new("which")
-        .arg(bin)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    find_in_path(bin).is_some()
 }
 
 pub fn spawn_detached_sh(cmd: &str) -> Result<(), String> {
-    Command::new("sh")
-        .args(["-c", cmd])
+    let mut c = Command::new("sh");
+    c.args(["-c", cmd])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        if let Some(disp) = detect_wayland_display() {
+            c.env("WAYLAND_DISPLAY", disp);
+        }
+    }
+    c.spawn()
         .map(|_| ())
         .map_err(|e| format!("spawn sh failed: {e}"))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HyprOverviewKind {
-    RyokuGlobal,
+    Global(String),
     HyprExpo,
     SpecialWorkspace,
 }
@@ -233,21 +233,23 @@ impl HyprClient {
 
     pub fn detect_overview_kind(&self) -> HyprOverviewKind {
         if let Ok(Value::Array(items)) = self.query_json("globalshortcuts") {
-            if items.iter().any(|it| {
-                it.get("name")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s == "ryoku:overview")
-                    .unwrap_or(false)
-            }) {
-                return HyprOverviewKind::RyokuGlobal;
+            for target in ["ryoku:overview", "caelestia:showall"] {
+                if items.iter().any(|it| {
+                    it.get("name")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s == target)
+                        .unwrap_or(false)
+                }) {
+                    return HyprOverviewKind::Global(target.to_string());
+                }
             }
         }
         if let Ok(Value::Array(binds)) = self.query_json("binds") {
             for b in &binds {
                 let disp = b.get("dispatcher").and_then(|v| v.as_str()).unwrap_or("");
                 let arg = b.get("arg").and_then(|v| v.as_str()).unwrap_or("");
-                if disp == "global" && arg == "ryoku:overview" {
-                    return HyprOverviewKind::RyokuGlobal;
+                if disp == "global" && (arg == "ryoku:overview" || arg == "caelestia:showall") {
+                    return HyprOverviewKind::Global(arg.to_string());
                 }
                 if disp.contains("hyprexpo") || arg.contains("hyprexpo") {
                     return HyprOverviewKind::HyprExpo;
@@ -358,7 +360,7 @@ impl HyprClient {
             | NiriActionId::CloseOverview => {
                 let kind = self.detect_overview_kind();
                 let lua = self.is_lua_mode();
-                let cmd = format_overview_command(kind, lua);
+                let cmd = format_overview_command(&kind, lua);
                 return self.send_checked(&cmd);
             }
             _ => {}
@@ -432,6 +434,13 @@ impl HyprClient {
             };
             return self.spawn_sh(cmd);
         }
+        if command_exists("caelestia") {
+            let cmd = match mode {
+                "monitor" => "caelestia screenshot",
+                _ => "caelestia screenshot -r",
+            };
+            return self.spawn_sh(cmd);
+        }
         if command_exists("hyprshot") {
             let m = match mode {
                 "monitor" => "output",
@@ -451,7 +460,7 @@ impl HyprClient {
         if command_exists("grim") {
             return self.spawn_sh("grim - | wl-copy");
         }
-        Err("no screenshot tool found (ryoku-cmd-ryoshot, hyprshot, grimblast, or grim)".into())
+        Err("no screenshot tool found (ryoku-cmd-ryoshot, caelestia, hyprshot, grimblast, or grim)".into())
     }
 
     pub fn query_snapshot(
@@ -509,12 +518,12 @@ pub fn next_hypr_transform(current: i64, spec: &str) -> Result<i64, String> {
     Ok(next)
 }
 
-pub fn format_overview_command(kind: HyprOverviewKind, lua: bool) -> String {
+pub fn format_overview_command(kind: &HyprOverviewKind, lua: bool) -> String {
     match (kind, lua) {
-        (HyprOverviewKind::RyokuGlobal, true) => {
-            "dispatch hl.dsp.global(\"ryoku:overview\")".into()
+        (HyprOverviewKind::Global(name), true) => {
+            format!("dispatch hl.dsp.global({})", lua_quote(name))
         }
-        (HyprOverviewKind::RyokuGlobal, false) => "dispatch global ryoku:overview".into(),
+        (HyprOverviewKind::Global(name), false) => format!("dispatch global {name}"),
         (HyprOverviewKind::HyprExpo, true) => "dispatch hyprexpo:expo toggle".into(),
         (HyprOverviewKind::HyprExpo, false) => "dispatch hyprexpo:expo toggle".into(),
         (HyprOverviewKind::SpecialWorkspace, true) => {

@@ -1,6 +1,5 @@
 use std::io;
 use std::os::fd::AsRawFd;
-use std::process::Command;
 
 use cev_proto::keycode::{KEY_LEFTCTRL, KEY_LEFTSHIFT, MOD_KEYCODES, ascii_to_evdev};
 use cev_proto::wire::MouseButton;
@@ -9,6 +8,8 @@ use evdev::{
     AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, EventType, InputEvent, InputId, KeyCode,
     RelativeAxisCode, SynchronizationCode, UinputAbsSetup,
 };
+
+use crate::compositor::find_in_path;
 
 #[inline]
 fn emit_batch_one_syscall(dev: &VirtualDevice, events: &[InputEvent]) -> io::Result<()> {
@@ -114,11 +115,7 @@ impl VirtualInput {
             .with_keys(&kbd_keys)?
             .build()?;
 
-        let has_wtype = Command::new("which")
-            .arg("wtype")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let has_wtype = find_in_path("wtype").is_some();
 
         Ok(Self {
             mouse,

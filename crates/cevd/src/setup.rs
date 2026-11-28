@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use cev_proto::crypto::decode_hex_32;
 
-use crate::compositor::{CompositorKind, detect_compositor};
+use crate::compositor::{CompositorKind, detect_compositor, find_in_path};
 use crate::config::{CeVConfig, control_socket_path, load_or_create_config, load_or_create_psk};
 use crate::hypr_ipc::HyprClient;
 use crate::server::{
@@ -38,11 +38,7 @@ pub fn missing_firewall_ports(list_ports_stdout: &str, port: u16, discovery_port
 }
 
 fn command_exists(bin: &str) -> bool {
-    Command::new("which")
-        .arg(bin)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    find_in_path(bin).is_some()
 }
 
 fn user_in_group(group: &str) -> bool {
@@ -157,6 +153,17 @@ fn ensure_service_running(cfg: &CeVConfig, opts: &SetupOptions) -> Result<bool, 
             unit_changed = true;
         }
     }
+
+    let _ = Command::new("systemctl")
+        .args([
+            "--user",
+            "import-environment",
+            "WAYLAND_DISPLAY",
+            "XDG_CURRENT_DESKTOP",
+            "HYPRLAND_INSTANCE_SIGNATURE",
+            "NIRI_SOCKET",
+        ])
+        .status();
 
     let _ = Command::new("systemctl")
         .args(["--user", "daemon-reload"])
@@ -322,6 +329,18 @@ pub fn run_setup(opts: SetupOptions) -> i32 {
         if adb_bin.is_some() { "OK" } else { "missing (install android-tools for USB mode)" },
         if has_wtype { "OK" } else { "missing (install wtype for non-ASCII fallback)" }
     );
+    if find_in_path("cevd").is_none() {
+        if let Ok(exe) = std::env::current_exe() {
+            println!(
+                "[WARN] `cevd` is not in $PATH (running from {}).",
+                exe.display()
+            );
+            println!(
+                "       Install globally so `cevd` works in any shell: sudo install -Dm755 {} /usr/local/bin/cevd",
+                exe.display()
+            );
+        }
+    }
 
     // 4. Firewalld check (unprivileged)
     let mut firewall_ok = true;

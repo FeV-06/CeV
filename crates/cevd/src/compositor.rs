@@ -1,3 +1,5 @@
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,6 +15,50 @@ use crate::hypr_ipc::{HyprClient, find_hypr_socket, run_hypr_event_loop, spawn_d
 use crate::niri_ipc::{
     MacroSummary, NiriClient, NiriSnapshot, build_snapshot, find_niri_socket, pack_center_norm,
 };
+
+pub fn find_in_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(bin);
+        if let Ok(meta) = std::fs::metadata(&cand) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+pub fn detect_wayland_display() -> Option<String> {
+    let rt = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let rt_path = PathBuf::from(&rt);
+    if let Some(disp) = std::env::var_os("WAYLAND_DISPLAY") {
+        let p = rt_path.join(&disp);
+        if UnixStream::connect(&p).is_ok() {
+            return Some(disp.to_string_lossy().into_owned());
+        }
+    }
+    let entries = std::fs::read_dir(&rt_path).ok()?;
+    let mut candidates: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy().into_owned();
+        if s.starts_with("wayland-") && !s.ends_with(".lock") {
+            let p = entry.path();
+            let mtime = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            candidates.push((mtime, s, p));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, name, p) in candidates {
+        if UnixStream::connect(&p).is_ok() {
+            return Some(name);
+        }
+    }
+    None
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompositorKind {

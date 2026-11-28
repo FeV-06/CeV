@@ -14,7 +14,7 @@
 - `packaging/arch/` — AUR `PKGBUILD`, `cev.install`, `70-cev-uinput.rules`, `cev-uinput.conf`, `cevd.service`.
 - `crates/cevd/src/uinput_dev.rs` — `VirtualInput`, `emit_batch_one_syscall`, `pinch_zoom`, `move_cursor_chars`, `parse_combo_string`.
 - `crates/cevd/src/input_watch.rs` — `spawn_physical_input_watcher` (`/dev/input/event*` via `evdev` + `libc::poll`) and `spawn_wayland_im_watcher` (`zwp_input_method_v2` box-switch detector).
-- `crates/cevd/src/compositor.rs` — `CompositorKind`, `CompositorClient`, `spawn_compositor_watcher` (auto-detects Niri vs Hyprland vs generic `/dev/uinput` fallback).
+- `crates/cevd/src/compositor.rs` — `CompositorKind`, `CompositorClient`, `find_in_path`, `detect_wayland_display`, `spawn_compositor_watcher` (auto-detects Niri vs Hyprland vs generic `/dev/uinput` fallback).
 - `crates/cevd/src/hypr_ipc.rs` — `HyprClient` (`.socket.sock` + `.socket2.sock`, Lua `hl.dsp.*`/`eval` vs legacy `.conf` auto-detection, `parse_monitors_center_norm`, `build_snapshot_from_values`, `run_hypr_event_loop`).
 - `crates/cevd/src/niri_ipc.rs` — `NiriClient`, `NiriSnapshot` (`compositor`, `capabilities`), `rotate_focused_output`, `focused_output_center_norm`.
 - `crates/cevd/src/media.rs` — `pactl subscribe` + `playerctl --follow` + `Condvar` watcher (`query_media_snapshot`, `execute_media_control`, `spawn_media_watcher`).
