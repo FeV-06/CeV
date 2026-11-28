@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.CeV" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">@color/stone_950</item>
+        <item name="android:navigationBarColor">@color/stone_950</item>
+        <item name="android:windowBackground">@color/stone_950</item>
+    </style>
+</resources>
