@@ -1,0 +1,66 @@
+# Current Development State
+
+## Completed & Verified on Host (2026-11-28)
+
+- **First-Run Onboarding, `cevd setup` Doctor, AUR Packaging & Offline QR Pairing:**
+  - **Desktop (`crates/cevd` + `packaging/arch/`):**
+    - `server.rs`: `parse_lan_ips_from_ip_output` filters virtual bridge/container NICs (`docker*`, `br-*`, `veth*`, `virbr*`, `podman*`, `waydroid*`, etc.) and sorts physical LAN IPs ahead of overlay/Tailscale IPs; `build_pairing_uri` URL-encodes hostnames and appends `&ips=...` when multiple IPs exist.
+    - `setup.rs` + `main.rs`: Added `cevd setup` (`--check`, `--no-pair`, `--yes`, `--port`, `--no-auto-adb`) checking `/dev/uinput` rw, `$NIRI_SOCKET`, `wl-clipboard`/`wireplumber`/`playerctl`/`libpulse`/`adb`/`wtype`, `firewalld` (`systemctl is-active` + `firewall-cmd --list-ports`), enabling `cevd.service` (respecting packaged `/usr/lib/systemd/user/cevd.service` vs `~/.config/systemd/user/cevd.service`), and printing pairing QR + 6-digit PIN.
+    - `packaging/arch/`: Added `PKGBUILD`, `cev.install`, `70-cev-uinput.rules`, `cev-uinput.conf`, and `cevd.service` for AUR (`yay`/`paru`/`pacseek`).
+  - **Android (`com.fev.cev`):**
+    - Added offline CameraX `1.4.2` + `com.google.zxing:core:3.5.4` (zero Play Services / ML Kit `.so` bloat) + optional `CAMERA` permission (`required="false"`).
+    - `CeVModels.kt`: Added `SavedHost.fallbackHosts`, subnet-aware multi-IP `parseCevUri`, and `CeVPreferences.isOnboardingCompleted`/`setOnboardingCompleted` (auto-migrating existing paired users).
+    - `QrScannerSheet.kt`: CameraX `PreviewView` + `ImageAnalysis` Y-plane `QRCodeReader` with normal + inverted luminance passes (handles dark-background terminal QR codes), animated scan beam, torch toggle, `BackHandler`, explicit `provider.unbindAll()` + `analysis.clearAnalyzer()` on scan/dispose, and `CAMERA` permission/Settings fallback.
+    - `OnboardingScreen.kt`: 4-step hardware-instrument wizard (`AnimatedContent` + `BackHandler`, dot-matrix `HardwareLinkHero` schematic, unified terminal command block, QR hero stage, grouped permissions + live `Obsidian`/`AMOLED` theme swatches, `Canvas` gesture tiles + tactile mini keycaps + dot-matrix live test pad).
+    - `MainActivity.kt` & `ConnectSheet.kt`: First-run onboarding launch, multi-IP fallback connect, `SCAN QR` + `RUN ONBOARDING GUIDE` in `ConnectSheet`.
+    - `TrackpadScreen.kt`: Improved 2-finger pinch vs scroll disambiguation for both right-hand and left-hand pinches (`twoFingerPid0/1` symmetric vector math, `opposing` dot-product check, `6.5dp`/`8.5dp` pinch priority ahead of `10dp` parallel scroll after `35ms` settle, `180ms` scroll-to-pinch rescue promotion, `6.5f` pinch gain).
+- **Versioning, Clean-Arch README, Private GitHub Repo & `v0.2.0` Release (2026-11-28):**
+  - Assigned `0.2.0` across `Cargo.toml` (`Cargo.lock`), `android/app/build.gradle.kts` (`versionCode = 2`, `versionName = "0.2.0"`), `packaging/arch/PKGBUILD` (`pkgver=0.2.0`, `url="https://github.com/FeV-06/CeV"`, installs `LICENSE`), and `scripts/build-all.sh` (reads `versionName` dynamically).
+  - Added `cevd --version` via `clap`, `LICENSE` (MIT), `/android/local.properties` to `.gitignore`, and a clean-Arch first-time-user `README.md` (covering `pacman` deps, `/dev/uinput` udev + `modules-load.d`, `firewalld`, `cevd setup`, APK onboarding, gestures, config, and troubleshooting).
+  - Initialized git in `/home/fev/GitRepos/CeV`, committed systematically by subsystem, created private GitHub repo `FeV-06/CeV`, pushed `main` + tag `v0.2.0`, and published GitHub Release `v0.2.0` with `CeV-0.2.0.apk`.
+- **Verification (2026-11-28):**
+  - Live `adb shell dumpsys batterystats com.fev.cev` (`u0a398`, 4h 36m on battery, 1h 34m active foreground): Option B cut background/FGS drain to near zero (`CeVKeepAliveService` `10m 7s` total vs `14h 56m`, `Background: 51ms`, `cpu:bg=0.44 mAh`, `cpu:fgs=0.44 mAh`, `wakelock=13ms`, `WiFi Sleep=70.1%`, `0` held `WifiLock`s, `Sensor 4` unused); `200 mAh` of `224 mAh` was normal foreground OLED screen-on time, and the `13.4 mAh` (`1m 9s`) `camera:bg` leak caught in the dump was fixed in `QrScannerSheet.kt`.
+  - `cargo test --workspace`: **10/10 passed** (`cev-core` 1, `cev-proto` 3, `cevd` 6).
+  - `./scripts/build-all.sh`: clean release build (`dist/cevd` 1.9 MB `cevd 0.2.0`, `libcev_core.so` 730 KB `arm64-v8a`, `dist/CeV-0.2.0.apk` 2.5 MB R8-minified).
+  - `unzip -l dist/CeV-0.2.0.apk` & `aapt dump badging`: verified `versionCode='2'`, `versionName='0.2.0'`, `CAMERA` permission, `libcev_core.so`, and zero Play Services/ML Kit `.so` bloat.
+  - `./dist/cevd setup --check` passed (`exit 0`); `bash -n packaging/arch/PKGBUILD packaging/arch/cev.install` passed.
+  - `~/.local/bin/cevd` updated atomically on disk (`0.2.0`).
+- **Implementation plans saved:**
+  - `/home/fev/GitRepos/CeV/.hermes/plans/2026-11-26_013000-live-keyboard-cursor-sync.md`
+  - `/home/fev/GitRepos/CeV/.hermes/plans/2026-11-27_000000-battery-optimization-option-b.md`
+  - `/home/fev/GitRepos/CeV/.hermes/plans/2026-11-28_021235-onboarding-and-qr-pairing.md`
+
+## Completed & Verified on Host (2026-11-27)
+
+- **Battery Optimization (Option B — Full-Stack Adaptive Demand-Driven Pipeline):**
+  - **Root cause diagnosed from `cevd.service` logs:** Phone (`Xiaomi 2412DPC0AI`) stayed connected continuously for 14+ hours (`04:44:37`–`18:49:05`) in the background because `CeVKeepAliveService` (`START_STICKY`) never stopped on `ON_STOP`, two `WIFI_MODE_FULL_LOW_LATENCY` `WifiLock`s stayed held continuously, `nativePing()` ran every 2s 24/7, `cevd` pushed Niri/Media/`input_watch` frames to backgrounded clients, `cev-core` threads polled on 250ms/500ms timeouts, `MainActivity` locked 120Hz + `FLAG_KEEP_SCREEN_ON` permanently, and `nativeSendMouseDelta` bypassed coalescing at 240–480Hz on the UI thread.
+  - **Implemented & verified:**
+    - `cev-proto`: `Frame::ClientState { active: bool }` (`0x17`) and `Frame::PinchZoom { delta_hi: i16, phase: u8 }` (`0x18`) + roundtrip tests.
+    - `cevd`: `TcpClientEntry` active tracking + `has_active_clients` gating `broadcast_frame`, `media_watcher`, and `input_watch` (`desktop_input`/`box_switch`), immediate `StateSync` + `MediaSync` resync on `active: true`, and `VirtualInput::pinch_zoom` (`KEY_LEFTCTRL` + `REL_WHEEL_HI_RES`/`REL_WHEEL` with `release_all()` cleanup).
+    - `cev-core`: persistent `EVENT_CHANNEL` (eliminating `nativePollEvent` blocking `nativeConnect`), zero-idle-wakeup threads (`tcp_rx.recv()` + `TcpOut::Shutdown`, `eventfd` + `poll(..., -1)` in `cev-cli-udp-rx`, `TCP_USER_TIMEOUT` + `shutdown` in `cev-cli-tcp-rx`), 6ms (~166Hz) coalescing with 0ms first-sample wake, `nativeSendPinchZoom`, and race-free `PENDING_ACTIONS` replay queue (5s discrete TTL / 2s motion TTL) flushed on reconnect.
+    - Android: `CeVKeepAliveService` stripped of `WifiLock` and given a 30s background grace timer (`ACTION_ENTER_BACKGROUND_GRACE`); `MainActivity` releases `WifiLock` on `onPause`/`onStop`, enforces 30s foreground idle disconnect (clearing `FLAG_KEEP_SCREEN_ON`, dropping to 60Hz, disarming gyro), wakes & auto-reconnects immediately on any `NativeCore.send*` / `onUserInteraction()` (replaying queued actions), boosts 120Hz only during active trackpad/gyro use, pauses `nativePing()` in background (5s foreground cadence), pauses `nativePollEvent` when backgrounded & disconnected, isolates telemetry into `@Stable` `CeVTelemetryState` + leaf composables, caches `displayRotation` via `DisplayListener` at 125Hz (`8000µs`) gyro sampling, moves cursor blink to draw phase, and adds 2-finger pinch-in/pinch-out zoom (`TrackpadTouchView` span vs midpoint disambiguation).
+- **Verification:**
+  - `cargo test --workspace`: **8/8 passed** (`cev-core` 1, `cev-proto` 3, `cevd` 4).
+  - `./scripts/build-all.sh`: clean release build (`dist/cevd` 1.8 MB, `libcev_core.so` 730 KB `arm64-v8a`, `dist/CeV-0.1.0.apk` 2.3 MB R8-minified, zero warnings).
+  - `nm -D android/app/src/main/jniLibs/arm64-v8a/libcev_core.so`: verified all 27 JNI exports (`nativeDisconnectIdle`, `nativeSetAutoQueue`, `nativeClearPendingActions`, `nativeWakeEventPoller`, `nativeSendClientState`, `nativeSendPinchZoom`, etc.).
+  - `unzip -l dist/CeV-0.1.0.apk` & `aapt dump badging`: verified `lib/arm64-v8a/libcev_core.so` and manifest permissions/launchable activity.
+  - `~/.local/bin/cevd` updated atomically on disk.
+- **Implementation plans saved:**
+  - `/home/fev/GitRepos/CeV/.hermes/plans/2026-11-26_013000-live-keyboard-cursor-sync.md`
+  - `/home/fev/GitRepos/CeV/.hermes/plans/2026-11-27_000000-battery-optimization-option-b.md` (all 7 `todo_list` tasks completed).
+
+## Pending User-Side Actions & Live Hardware Verification
+
+1. **Restart running `cevd` service** so the `0.2.0` binary (`--version`, `cevd setup`, `0x17 ClientState`, `0x14`–`0x16`) is active: `systemctl --user restart cevd.service`.
+2. **Install `CeV-0.2.0.apk` on phone** (from `dist/CeV-0.2.0.apk` or GitHub Release `v0.2.0`): `adb install -r /home/fev/GitRepos/CeV/dist/CeV-0.2.0.apk`.
+3. **Live hardware verification after install + `cevd` restart:**
+   - Confirm `QrScannerSheet` releases CameraX cleanly (`0` `camera:bg` drain in `adb shell dumpsys batterystats com.fev.cev`).
+   - Confirm symmetric left/right-hand 2-finger pinch-to-zoom and 2F scroll disambiguation on `TrackpadScreen`.
+   - Confirm `cevd setup`, camera QR scan, and 4-step onboarding flow end-to-end.
+
+## Known External / OS Limitations
+
+- **HyperOS 3-finger vertical swipe:** Intercepted by `system_server` before reaching the app unless disabled in HyperOS gesture settings; mitigated via `NIRI` 1F swipe mode + quick-nav strip.
+- **Terminal prompt `PULL`:** Terminal emulators (`foot`, `kitty`, etc.) do not expose PTY line buffers to Wayland or AT-SPI2, and `Ctrl+C` sends `SIGINT`; `cevd` explicitly blocks `PULL` on terminal `app_id`s.
+- **Wayland `zwp_input_method_v2` exclusivity:** Only one IME can bind per seat; if `fcitx5`/`ibus` is started later, `cevd`'s box-switch watcher exits cleanly on `unavailable` while physical `evdev` + Niri window-switch desync detection remain active.
+- **Git & Hermes project trust:** `/home/fev/GitRepos/CeV` now has `.git` initialized (`FeV-06/CeV`, private); add `/home/fev/GitRepos/CeV` to `skills.trusted_project_dirs` in `~/.hermes/config.yaml` if project-local `/cev-development` auto-discovery is desired.
