@@ -3,8 +3,8 @@
 ## Workspace Layout (`/home/fev/GitRepos/CeV`)
 
 - `Cargo.toml` — Rust 2024 workspace (`cev-proto`, `cev-core`, `cevd`), release profile (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`).
-- `.cargo/config.toml` — Cross-compile config for `aarch64-linux-android` using NDK `27.1.12297006` (`aarch64-linux-android26-clang`, `llvm-ar`, `+neon`).
-- `crates/cev-proto/` — Shared protocol, crypto, keycodes, and Niri action IDs (compiles on both Linux and Android).
+- `.cargo/config.toml` — Cross-compile rustflags (`+neon`) for `aarch64-linux-android`; `scripts/build-rust-android.sh` auto-detects `$ANDROID_HOME` and NDK (`27.1.12297006` or newest) and exports `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` + `AR_aarch64_linux_android`.
+- `crates/cev-proto/` — Shared protocol, crypto, keycodes, and Niri/Hyprland action IDs (`NiriActionId` / `WmActionId` `1..=126`, compiles on both Linux and Android).
 - `crates/cev-core/` — Android `cdylib` (`libcev_core.so`) exposing JNI bindings under `com.fev.cev.nativecore.NativeCore`.
 - `crates/cevd/` — Desktop Linux CLI & daemon (`cevd`).
 - `android/` — Native Kotlin + Jetpack Compose Android app (`com.fev.cev`, `minSdk = 26`, `compileSdk = 35`, `targetSdk = 35`, `arm64-v8a`).

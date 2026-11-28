@@ -26,14 +26,14 @@
 - **Versioning, Clean-Arch README, Private GitHub Repo & `v0.2.0` Release (2026-11-28):**
   - Assigned `0.2.0` across `Cargo.toml` (`Cargo.lock`), `android/app/build.gradle.kts` (`versionCode = 2`, `versionName = "0.2.0"`), `packaging/arch/PKGBUILD` (`pkgver=0.2.0`, `url="https://github.com/FeV-06/CeV"`, installs `LICENSE`), and `scripts/build-all.sh` (reads `versionName` dynamically).
   - Added `cevd --version` via `clap`, `LICENSE` (MIT), `/android/local.properties` to `.gitignore`, and a clean-Arch first-time-user `README.md` (covering Niri + Hyprland, `pacman` deps, `/dev/uinput` udev + `modules-load.d`, `firewalld`, `cevd setup`, APK onboarding, gestures, config, and troubleshooting).
-  - Initialized git in `/home/fev/GitRepos/CeV`, created private GitHub repo `FeV-06/CeV`, pushed `v0.2.0` + published GitHub Release `v0.2.0` with `CeV-0.2.0.apk` (note: Hyprland commits are committed locally on `main` after `v0.2.0` and not yet pushed).
+  - Initialized git in `/home/fev/GitRepos/CeV`, created private GitHub repo `FeV-06/CeV`, published GitHub Release `v0.2.0` (`b763658`) with `CeV-0.2.0.apk`, and pushed Hyprland + clean-Arch/Caelestia commits to `origin/main` (`aa6192e`; note: GitHub Release `v0.2.0` still holds the pre-Hyprland APK until a new release/tag is cut).
 - **Verification (2026-11-28):**
   - Live `adb shell dumpsys batterystats com.fev.cev` (`u0a398`, 4h 36m on battery, 1h 34m active foreground): Option B cut background/FGS drain to near zero (`CeVKeepAliveService` `10m 7s` total vs `14h 56m`, `Background: 51ms`, `cpu:bg=0.44 mAh`, `cpu:fgs=0.44 mAh`, `wakelock=13ms`, `WiFi Sleep=70.1%`, `0` held `WifiLock`s, `Sensor 4` unused); `200 mAh` of `224 mAh` was normal foreground OLED screen-on time, and the `13.4 mAh` (`1m 9s`) `camera:bg` leak caught in the dump was fixed in `QrScannerSheet.kt`.
-  - `cargo test --workspace`: **15/15 passed** (`cev-core` 1, `cev-proto` 3, `cevd` 11 incl. mock Hyprland Lua & legacy `.conf` socket tests).
+  - `cargo test --workspace`: **15/15 passed** (`cev-core` 1, `cev-proto` 3, `cevd` 11 incl. mock Hyprland Lua & legacy `.conf` socket tests and named workspace snapshot).
   - `./scripts/build-all.sh`: clean release build (`dist/cevd` 2.0 MB `cevd 0.2.0`, `libcev_core.so` 730 KB `arm64-v8a`, `dist/CeV-0.2.0.apk` 2.5 MB R8-minified).
   - `unzip -l dist/CeV-0.2.0.apk` & `aapt dump badging`: verified `versionCode='2'`, `versionName='0.2.0'`, `CAMERA` permission, `libcev_core.so`, and zero Play Services/ML Kit `.so` bloat.
-  - `./dist/cevd setup --check`, `./dist/cevd status`, `./dist/cevd test-input`, and `bash -n packaging/arch/PKGBUILD packaging/arch/cev.install` passed (`exit 0`).
-  - `~/.local/bin/cevd` updated atomically on disk (`0.2.0` with Hyprland support).
+  - `PATH="/usr/bin:/bin" ./dist/cevd setup --check`, `./dist/cevd status`, `./dist/cevd test-input`, and `bash -n packaging/arch/PKGBUILD packaging/arch/cev.install scripts/build-rust-android.sh scripts/build-all.sh` passed (`exit 0`).
+  - `~/.local/bin/cevd` updated atomically on disk (`0.2.0`) and `cevd.service` restarted (`PID 155487`, active).
 - **Implementation plans saved:**
   - `/home/fev/GitRepos/CeV/.hermes/plans/2026-11-26_013000-live-keyboard-cursor-sync.md`
   - `/home/fev/GitRepos/CeV/.hermes/plans/2026-11-27_000000-battery-optimization-option-b.md`
@@ -61,13 +61,12 @@
 
 ## Pending User-Side Actions & Live Hardware Verification
 
-1. **Restart running `cevd` service** so the `0.2.0` binary (`--version`, `cevd setup`, `0x17 ClientState`, `0x14`–`0x16`) is active: `systemctl --user restart cevd.service`.
-2. **Install `CeV-0.2.0.apk` on phone** (from `dist/CeV-0.2.0.apk` or GitHub Release `v0.2.0`): `adb install -r /home/fev/GitRepos/CeV/dist/CeV-0.2.0.apk`.
-3. **Live hardware verification after install + `cevd` restart:**
+1. **Install updated `CeV-0.2.0.apk` on phone** (built locally with Hyprland UI; GitHub Release `v0.2.0` still holds the pre-Hyprland APK until a new release is cut): `adb install -r /home/fev/GitRepos/CeV/dist/CeV-0.2.0.apk`.
+2. **Live hardware verification:**
    - Confirm `QrScannerSheet` releases CameraX cleanly (`0` `camera:bg` drain in `adb shell dumpsys batterystats com.fev.cev`).
    - Confirm symmetric left/right-hand 2-finger pinch-to-zoom and 2F scroll disambiguation on `TrackpadScreen`.
    - Confirm `cevd setup`, camera QR scan, and 4-step onboarding flow end-to-end.
-   - Confirm live Hyprland `0.57.0` session (`HYPR & MEDIA` deck, `HYPR` 1F swipe mode, `ryoku:overview` / `special:scratch`, `eval hl.monitor(...)` rotation, `GYRO` multi-monitor centering, and terminal `PULL` guard).
+   - Confirm live Hyprland `0.57.0` session (both Ryoku and Caelestia/clean Arch: `HYPR & MEDIA` deck, `HYPR` 1F swipe mode, `ryoku:overview` / `caelestia:showall` / `special:scratch`, `eval hl.monitor(...)` rotation, `GYRO` multi-monitor centering, named workspaces, and terminal `PULL` guard).
 
 ## Known External / OS Limitations
 

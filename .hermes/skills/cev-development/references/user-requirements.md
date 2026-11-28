@@ -27,6 +27,8 @@
   - **Live keyboard cursor & focus sync:** Enter / Shift+Enter (`↵`) and Backspace must stay 1-to-1 in sync; tapping inside the live sentence on Android must move the desktop cursor; desktop cursor moves / text-box switches must be detected/synced rather than silently appending to the end of a stale sentence.
   - **30s idle disconnect + action replay on wake:** Disconnect after 30s idle (both foreground and background grace), auto-reconnect on app launch or whenever the user starts interacting again, and save/replay the user's wake-up action(s) automatically once reconnected.
   - **2-finger pinch-in / pinch-out zoom:** Pinching out zooms in and pinching in zooms out on the trackpad.
+  - **Hyprland + multi-compositor dynamic UI:** Keep Niri actions intact while adding full Hyprland compatibility (including Caelestia and Ryoku); dynamically detect the active compositor on desktop (even across logout/login) and adapt the Android UI reactively to whichever host/compositor is connected.
+  - **Clean Arch Linux install compatibility:** Resolve `rust` vs `rustup` conflict (`rustup` needed for `aarch64-linux-android`), ensure `cevd` lands in default `$PATH` (`/usr/local/bin/cevd`), and avoid missing-tool failures (`which`, `WAYLAND_DISPLAY` in `systemd --user`).
 
 ## Standing User & Environment Constraints
 
