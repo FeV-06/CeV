@@ -61,48 +61,96 @@ fun NiriDeckScreen(
         NativeCore.sendNiriAction(btn.actionId, btn.argI32, btn.argStr)
     }
 
+    val isHypr = snapshot.isHyprland
+
     val navRows = if (!moveMode) {
-        listOf(
+        if (isHypr) {
             listOf(
-                DeckBtn("COL FIRST", NiriActions.FOCUS_COLUMN_FIRST),
-                DeckBtn("WIN ↑", NiriActions.FOCUS_WINDOW_UP),
-                DeckBtn("WS ↑", NiriActions.FOCUS_WORKSPACE_UP),
-                DeckBtn("COL LAST", NiriActions.FOCUS_COLUMN_LAST),
-            ),
+                listOf(
+                    DeckBtn("PREV WIN", NiriActions.CYCLE_PREV_WINDOW),
+                    DeckBtn("WIN ↑", NiriActions.FOCUS_WINDOW_UP),
+                    DeckBtn("WS ↑", NiriActions.FOCUS_WORKSPACE_UP),
+                    DeckBtn("NEXT WIN", NiriActions.CYCLE_NEXT_WINDOW),
+                ),
+                listOf(
+                    DeckBtn("WIN ←", NiriActions.FOCUS_COLUMN_OR_MONITOR_LEFT, accent = true),
+                    DeckBtn("WIN ↓", NiriActions.FOCUS_WINDOW_DOWN),
+                    DeckBtn("WS ↓", NiriActions.FOCUS_WORKSPACE_DOWN),
+                    DeckBtn("WIN →", NiriActions.FOCUS_COLUMN_OR_MONITOR_RIGHT, accent = true),
+                ),
+                listOf(
+                    DeckBtn("MON ←", NiriActions.FOCUS_MONITOR_LEFT),
+                    DeckBtn("LAST WIN", NiriActions.FOCUS_WINDOW_PREVIOUS),
+                    DeckBtn("PREV WS", NiriActions.FOCUS_WORKSPACE_PREVIOUS),
+                    DeckBtn("MON →", NiriActions.FOCUS_MONITOR_RIGHT),
+                ),
+            )
+        } else {
             listOf(
-                DeckBtn("COL ←", NiriActions.FOCUS_COLUMN_OR_MONITOR_LEFT, accent = true),
-                DeckBtn("WIN ↓", NiriActions.FOCUS_WINDOW_DOWN),
-                DeckBtn("WS ↓", NiriActions.FOCUS_WORKSPACE_DOWN),
-                DeckBtn("COL →", NiriActions.FOCUS_COLUMN_OR_MONITOR_RIGHT, accent = true),
-            ),
-            listOf(
-                DeckBtn("MON ←", NiriActions.FOCUS_MONITOR_LEFT),
-                DeckBtn("PREV WIN", NiriActions.FOCUS_WINDOW_PREVIOUS),
-                DeckBtn("PREV WS", NiriActions.FOCUS_WORKSPACE_PREVIOUS),
-                DeckBtn("MON →", NiriActions.FOCUS_MONITOR_RIGHT),
-            ),
-        )
+                listOf(
+                    DeckBtn("COL FIRST", NiriActions.FOCUS_COLUMN_FIRST),
+                    DeckBtn("WIN ↑", NiriActions.FOCUS_WINDOW_UP),
+                    DeckBtn("WS ↑", NiriActions.FOCUS_WORKSPACE_UP),
+                    DeckBtn("COL LAST", NiriActions.FOCUS_COLUMN_LAST),
+                ),
+                listOf(
+                    DeckBtn("COL ←", NiriActions.FOCUS_COLUMN_OR_MONITOR_LEFT, accent = true),
+                    DeckBtn("WIN ↓", NiriActions.FOCUS_WINDOW_DOWN),
+                    DeckBtn("WS ↓", NiriActions.FOCUS_WORKSPACE_DOWN),
+                    DeckBtn("COL →", NiriActions.FOCUS_COLUMN_OR_MONITOR_RIGHT, accent = true),
+                ),
+                listOf(
+                    DeckBtn("MON ←", NiriActions.FOCUS_MONITOR_LEFT),
+                    DeckBtn("PREV WIN", NiriActions.FOCUS_WINDOW_PREVIOUS),
+                    DeckBtn("PREV WS", NiriActions.FOCUS_WORKSPACE_PREVIOUS),
+                    DeckBtn("MON →", NiriActions.FOCUS_MONITOR_RIGHT),
+                ),
+            )
+        }
     } else {
-        listOf(
+        if (isHypr) {
             listOf(
-                DeckBtn("CONSUME ←", NiriActions.CONSUME_OR_EXPEL_LEFT),
-                DeckBtn("MOVE WIN ↑", NiriActions.MOVE_WINDOW_UP),
-                DeckBtn("WIN → WS ↑", NiriActions.MOVE_WINDOW_TO_WORKSPACE_UP),
-                DeckBtn("EXPEL →", NiriActions.CONSUME_OR_EXPEL_RIGHT),
-            ),
+                listOf(
+                    DeckBtn("GRP ←", NiriActions.CONSUME_OR_EXPEL_LEFT),
+                    DeckBtn("MOVE ↑", NiriActions.MOVE_WINDOW_UP),
+                    DeckBtn("→ WS ↑", NiriActions.MOVE_WINDOW_TO_WORKSPACE_UP),
+                    DeckBtn("GRP →", NiriActions.CONSUME_OR_EXPEL_RIGHT),
+                ),
+                listOf(
+                    DeckBtn("MOVE ←", NiriActions.MOVE_COLUMN_LEFT, accent = true),
+                    DeckBtn("MOVE ↓", NiriActions.MOVE_WINDOW_DOWN),
+                    DeckBtn("→ WS ↓", NiriActions.MOVE_WINDOW_TO_WORKSPACE_DOWN),
+                    DeckBtn("MOVE →", NiriActions.MOVE_COLUMN_RIGHT, accent = true),
+                ),
+                listOf(
+                    DeckBtn("→ MON ←", NiriActions.MOVE_COLUMN_TO_MONITOR_LEFT),
+                    DeckBtn("SWAP ←", NiriActions.SWAP_WINDOW_LEFT),
+                    DeckBtn("SWAP →", NiriActions.SWAP_WINDOW_RIGHT),
+                    DeckBtn("→ MON →", NiriActions.MOVE_COLUMN_TO_MONITOR_RIGHT),
+                ),
+            )
+        } else {
             listOf(
-                DeckBtn("MOVE COL ←", NiriActions.MOVE_COLUMN_LEFT, accent = true),
-                DeckBtn("MOVE WIN ↓", NiriActions.MOVE_WINDOW_DOWN),
-                DeckBtn("WIN → WS ↓", NiriActions.MOVE_WINDOW_TO_WORKSPACE_DOWN),
-                DeckBtn("MOVE COL →", NiriActions.MOVE_COLUMN_RIGHT, accent = true),
-            ),
-            listOf(
-                DeckBtn("COL → MON ←", NiriActions.MOVE_COLUMN_TO_MONITOR_LEFT),
-                DeckBtn("SWAP ←", NiriActions.SWAP_WINDOW_LEFT),
-                DeckBtn("SWAP →", NiriActions.SWAP_WINDOW_RIGHT),
-                DeckBtn("COL → MON →", NiriActions.MOVE_COLUMN_TO_MONITOR_RIGHT),
-            ),
-        )
+                listOf(
+                    DeckBtn("CONSUME ←", NiriActions.CONSUME_OR_EXPEL_LEFT),
+                    DeckBtn("MOVE WIN ↑", NiriActions.MOVE_WINDOW_UP),
+                    DeckBtn("WIN → WS ↑", NiriActions.MOVE_WINDOW_TO_WORKSPACE_UP),
+                    DeckBtn("EXPEL →", NiriActions.CONSUME_OR_EXPEL_RIGHT),
+                ),
+                listOf(
+                    DeckBtn("MOVE COL ←", NiriActions.MOVE_COLUMN_LEFT, accent = true),
+                    DeckBtn("MOVE WIN ↓", NiriActions.MOVE_WINDOW_DOWN),
+                    DeckBtn("WIN → WS ↓", NiriActions.MOVE_WINDOW_TO_WORKSPACE_DOWN),
+                    DeckBtn("MOVE COL →", NiriActions.MOVE_COLUMN_RIGHT, accent = true),
+                ),
+                listOf(
+                    DeckBtn("COL → MON ←", NiriActions.MOVE_COLUMN_TO_MONITOR_LEFT),
+                    DeckBtn("SWAP ←", NiriActions.SWAP_WINDOW_LEFT),
+                    DeckBtn("SWAP →", NiriActions.SWAP_WINDOW_RIGHT),
+                    DeckBtn("COL → MON →", NiriActions.MOVE_COLUMN_TO_MONITOR_RIGHT),
+                ),
+            )
+        }
     }
 
     @Composable
@@ -119,7 +167,7 @@ fun NiriDeckScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = snapshot.focusedWindow?.appId ?: if (snapshot.niriAvailable) "NO FOCUSED WINDOW" else "NIRI IPC OFFLINE",
+                    text = snapshot.focusedWindow?.appId ?: if (snapshot.niriAvailable) "NO FOCUSED WINDOW" else "${snapshot.compositorLabel} IPC OFFLINE",
                     color = CeVColors.Amber,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
@@ -128,7 +176,7 @@ fun NiriDeckScreen(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = snapshot.focusedWindow?.title ?: "Connect to desktop to stream live Niri state",
+                    text = snapshot.focusedWindow?.title ?: "Connect to desktop to stream live ${snapshot.compositorLabel} state",
                     color = CeVColors.TextSecondary,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
@@ -191,33 +239,70 @@ fun NiriDeckScreen(
         }
 
         SectionLabel("LAYOUT & WINDOW")
-        DeckRow(
-            listOf(
-                DeckBtn("PRESET W", NiriActions.SWITCH_PRESET_COLUMN_WIDTH),
-                DeckBtn("MAX COL", NiriActions.MAXIMIZE_COLUMN, accent = true),
-                DeckBtn("FULLSCR", NiriActions.FULLSCREEN_WINDOW),
-                DeckBtn("FLOAT", NiriActions.TOGGLE_WINDOW_FLOATING),
-            ),
-            ::fire,
-        )
-        DeckRow(
-            listOf(
-                DeckBtn("W -10%", NiriActions.SET_COLUMN_WIDTH, argStr = "-10%"),
-                DeckBtn("W +10%", NiriActions.SET_COLUMN_WIDTH, argStr = "+10%"),
-                DeckBtn("CENTER", NiriActions.CENTER_COLUMN),
-                DeckBtn("TABBED", NiriActions.TOGGLE_COLUMN_TABBED),
-            ),
-            ::fire,
-        )
-        DeckRow(
-            listOf(
-                DeckBtn("H -10%", NiriActions.SET_WINDOW_HEIGHT, argStr = "-10%"),
-                DeckBtn("H +10%", NiriActions.SET_WINDOW_HEIGHT, argStr = "+10%"),
-                DeckBtn("EXPAND", NiriActions.EXPAND_COLUMN),
-                DeckBtn("CLOSE WIN", NiriActions.CLOSE_WINDOW, danger = true),
-            ),
-            ::fire,
-        )
+        if (isHypr) {
+            DeckRow(
+                listOf(
+                    DeckBtn("SPLIT", NiriActions.TOGGLE_SPLIT),
+                    DeckBtn("MAXIMIZE", NiriActions.MAXIMIZE_COLUMN, accent = true),
+                    DeckBtn("FULLSCR", NiriActions.FULLSCREEN_WINDOW),
+                    DeckBtn("FLOAT", NiriActions.TOGGLE_WINDOW_FLOATING),
+                ),
+                ::fire,
+            )
+            DeckRow(
+                listOf(
+                    DeckBtn("W -10%", NiriActions.SET_COLUMN_WIDTH, argStr = "-10%"),
+                    DeckBtn("W +10%", NiriActions.SET_COLUMN_WIDTH, argStr = "+10%"),
+                    DeckBtn("CENTER", NiriActions.CENTER_COLUMN),
+                    DeckBtn("GROUP", NiriActions.TOGGLE_COLUMN_TABBED),
+                ),
+                ::fire,
+            )
+            DeckRow(
+                listOf(
+                    DeckBtn("H -10%", NiriActions.SET_WINDOW_HEIGHT, argStr = "-10%"),
+                    DeckBtn("H +10%", NiriActions.SET_WINDOW_HEIGHT, argStr = "+10%"),
+                    DeckBtn("PIN", NiriActions.PIN_WINDOW),
+                    DeckBtn("CLOSE WIN", NiriActions.CLOSE_WINDOW, danger = true),
+                ),
+                ::fire,
+            )
+            DeckRow(
+                listOf(
+                    DeckBtn("SCRATCH", NiriActions.TOGGLE_SPECIAL_WORKSPACE, argStr = "scratch", accent = true),
+                    DeckBtn("→ SCRATCH", NiriActions.MOVE_TO_SPECIAL_WORKSPACE, argStr = "scratch"),
+                ),
+                ::fire,
+            )
+        } else {
+            DeckRow(
+                listOf(
+                    DeckBtn("PRESET W", NiriActions.SWITCH_PRESET_COLUMN_WIDTH),
+                    DeckBtn("MAX COL", NiriActions.MAXIMIZE_COLUMN, accent = true),
+                    DeckBtn("FULLSCR", NiriActions.FULLSCREEN_WINDOW),
+                    DeckBtn("FLOAT", NiriActions.TOGGLE_WINDOW_FLOATING),
+                ),
+                ::fire,
+            )
+            DeckRow(
+                listOf(
+                    DeckBtn("W -10%", NiriActions.SET_COLUMN_WIDTH, argStr = "-10%"),
+                    DeckBtn("W +10%", NiriActions.SET_COLUMN_WIDTH, argStr = "+10%"),
+                    DeckBtn("CENTER", NiriActions.CENTER_COLUMN),
+                    DeckBtn("TABBED", NiriActions.TOGGLE_COLUMN_TABBED),
+                ),
+                ::fire,
+            )
+            DeckRow(
+                listOf(
+                    DeckBtn("H -10%", NiriActions.SET_WINDOW_HEIGHT, argStr = "-10%"),
+                    DeckBtn("H +10%", NiriActions.SET_WINDOW_HEIGHT, argStr = "+10%"),
+                    DeckBtn("EXPAND", NiriActions.EXPAND_COLUMN),
+                    DeckBtn("CLOSE WIN", NiriActions.CLOSE_WINDOW, danger = true),
+                ),
+                ::fire,
+            )
+        }
 
         SectionLabel("DISPLAY ROTATION & SYSTEM")
         DeckRow(

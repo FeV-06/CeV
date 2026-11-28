@@ -853,7 +853,7 @@ private fun CeVRoot(activity: MainActivity) {
                         NativeCore.notifyUserActivity()
                         activeTab = CeVTab.KEYBOARD
                     }
-                    TabPill("NIRI & MEDIA", CeVIcons.GridView, activeTab == CeVTab.NIRI, Modifier.weight(1f)) {
+                    TabPill("${telemetry.niriSnapshot.compositorLabel} & MEDIA", CeVIcons.GridView, activeTab == CeVTab.NIRI, Modifier.weight(1f)) {
                         NativeCore.notifyUserActivity()
                         activeTab = CeVTab.NIRI
                     }
@@ -882,6 +882,8 @@ private fun CeVRoot(activity: MainActivity) {
                         isForeground = isForeground,
                         isConnected = isConnected,
                         idleDisconnected = idleDisconnected,
+                        compositorLabel = telemetry.niriSnapshot.compositorLabel,
+                        isHyprland = telemetry.niriSnapshot.isHyprland,
                         onTrackpadActiveChanged = { trackpadActive = it },
                     )
                     CeVTab.KEYBOARD -> KeyboardScreen(

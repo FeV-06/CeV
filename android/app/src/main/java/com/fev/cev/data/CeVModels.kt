@@ -70,11 +70,23 @@ data class MacroSummary(
 @Serializable
 data class NiriSnapshot(
     @SerialName("niri_available") val niriAvailable: Boolean = false,
+    val compositor: String = "niri",
     @SerialName("overview_open") val overviewOpen: Boolean = false,
     val workspaces: List<WorkspaceInfo> = emptyList(),
     @SerialName("focused_window") val focusedWindow: FocusedWindowInfo? = null,
     val macros: List<MacroSummary> = emptyList(),
-)
+    val capabilities: List<String> = emptyList(),
+) {
+    val isHyprland: Boolean
+        get() = compositor.equals("hyprland", ignoreCase = true)
+
+    val compositorLabel: String
+        get() = when {
+            isHyprland -> "HYPR"
+            niriAvailable -> "NIRI"
+            else -> "WM"
+        }
+}
 
 @Immutable
 @Serializable

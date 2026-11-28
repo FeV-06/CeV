@@ -260,7 +260,7 @@ fun OnboardingScreen(
                             letterSpacing = (-0.3).sp,
                         )
                         Text(
-                            text = "ARCH + NIRI",
+                            text = "NIRI · HYPR",
                             color = CeVColors.Amber,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
@@ -595,7 +595,7 @@ private fun StepDesktopSetup(
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
-            text = "Hardware-grade control for Arch + Niri",
+            text = "Hardware-grade control for Arch + Wayland",
             color = CeVColors.TextPrimary,
             fontWeight = FontWeight.Bold,
             fontSize = 22.sp,
@@ -603,7 +603,7 @@ private fun StepDesktopSetup(
             letterSpacing = (-0.4).sp,
         )
         Text(
-            text = "240Hz+ unbuffered trackpad, gyro air-mouse, live keyboard sync, and direct Niri IPC over encrypted UDP + TCP.",
+            text = "240Hz+ unbuffered trackpad, gyro air-mouse, live keyboard sync, and direct Niri / Hyprland IPC over encrypted UDP + TCP.",
             color = CeVColors.TextSecondary,
             fontSize = 13.sp,
             lineHeight = 19.sp,
@@ -653,8 +653,8 @@ private fun StepDesktopSetup(
         HorizontalDivider(color = CeVColors.BorderSubtle)
         TerminalCommandRow(
             index = "2",
-            title = "Run guided setup inside Niri",
-            subtitle = "Checks /dev/uinput, Niri IPC, wl-clipboard, firewalld, enables cevd.service, and prints QR + PIN",
+            title = "Run guided setup inside Niri or Hyprland",
+            subtitle = "Checks /dev/uinput, compositor IPC, wl-clipboard, firewalld, enables cevd.service, and prints QR + PIN",
             command = "cevd setup",
             copied = copiedTag == "setup",
             onCopy = { onCopy("setup", "cevd setup") },
@@ -799,7 +799,7 @@ private fun HardwareLinkHero(animatorsEnabled: Boolean) {
                 fontSize = 9.sp,
             )
             Text(
-                text = "uinput · NIRI IPC",
+                text = "uinput · WM IPC",
                 color = CeVColors.TextMuted,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 9.sp,
@@ -1194,7 +1194,7 @@ private fun StepPairAndConnect(
                     Text(
                         text = buildString {
                             append("${d.ip}:${d.port}")
-                            append(if (d.niri) " · Niri ready" else " · uinput")
+                            append(if (d.niri) " · WM ready" else " · uinput")
                             if (d.pairing) append(" · PIN OPEN")
                         },
                         color = CeVColors.TextSecondary,
@@ -1403,7 +1403,7 @@ private fun StepDeviceReadiness(
                 fontSize = 12.sp,
             )
             Text(
-                text = "HyperOS intercepts 3-finger vertical swipes. Toggle the NIRI pill on the trackpad for 1-finger workspace/column swipes.",
+                text = "HyperOS intercepts 3-finger vertical swipes. Toggle the NIRI / HYPR pill on the trackpad for 1-finger workspace/window swipes.",
                 color = CeVColors.TextSecondary,
                 fontSize = 11.sp,
                 lineHeight = 16.sp,
@@ -1600,7 +1600,7 @@ private fun StepControlsAndLiveCheck(
         )
         GestureTile(
             kind = 3,
-            title = "NIRI & GYRO",
+            title = "WM & GYRO",
             detail = "1F swipes · Air-mouse + scroll",
             modifier = Modifier.weight(1f),
         )
@@ -1771,7 +1771,7 @@ private fun StepControlsAndLiveCheck(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "Pair a desktop to test live cursor & Niri actions.",
+                    text = "Pair a desktop to test live cursor & compositor actions.",
                     color = CeVColors.TextSecondary,
                     fontSize = 12.sp,
                     modifier = Modifier.weight(1f),

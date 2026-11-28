@@ -313,4 +313,11 @@ object NiriActions {
     const val SHOW_HOTKEY_OVERLAY = 117
     const val SPAWN_SH = 119
     const val OUTPUT_TRANSFORM = 120
+
+    const val TOGGLE_SPECIAL_WORKSPACE = 121
+    const val MOVE_TO_SPECIAL_WORKSPACE = 122
+    const val PIN_WINDOW = 123
+    const val CYCLE_NEXT_WINDOW = 124
+    const val CYCLE_PREV_WINDOW = 125
+    const val TOGGLE_SPLIT = 126
 }

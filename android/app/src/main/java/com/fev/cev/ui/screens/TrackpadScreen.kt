@@ -87,6 +87,8 @@ fun TrackpadScreen(
     isForeground: Boolean = true,
     isConnected: Boolean = false,
     idleDisconnected: Boolean = false,
+    compositorLabel: String = "NIRI",
+    isHyprland: Boolean = false,
     onTrackpadActiveChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -311,6 +313,7 @@ fun TrackpadScreen(
                 gyroActive = gyroActive,
                 scrollLocked = scrollLocked,
                 niriGestureMode = niriGestureMode,
+                compositorLabel = compositorLabel,
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(12.dp),
@@ -325,7 +328,7 @@ fun TrackpadScreen(
             ) {
                 TrackpadHzBadge(hudState = hudState)
 
-                // Niri 1F swipe mode toggle
+                // Compositor 1F swipe mode toggle (Niri / Hyprland)
                 Box(
                     modifier = Modifier
                         .height(28.dp)
@@ -350,7 +353,7 @@ fun TrackpadScreen(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = "NIRI",
+                        text = compositorLabel,
                         color = if (niriGestureMode) CeVColors.BgApp else CeVColors.TextPrimary,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
@@ -555,12 +558,14 @@ fun TrackpadScreen(
                         .padding(horizontal = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    val leftLbl = if (isHyprland) "← WIN" else "← COL"
+                    val rightLbl = if (isHyprland) "WIN →" else "COL →"
                     listOf(
-                        "← COL" to NiriActions.FOCUS_COLUMN_LEFT,
+                        leftLbl to NiriActions.FOCUS_COLUMN_LEFT,
                         "WS ↑" to NiriActions.FOCUS_WORKSPACE_UP,
                         "OVW" to NiriActions.TOGGLE_OVERVIEW,
                         "WS ↓" to NiriActions.FOCUS_WORKSPACE_DOWN,
-                        "COL →" to NiriActions.FOCUS_COLUMN_RIGHT,
+                        rightLbl to NiriActions.FOCUS_COLUMN_RIGHT,
                     ).forEach { (lbl, act) ->
                         Box(
                             modifier = Modifier
@@ -634,13 +639,14 @@ private fun TrackpadGestureLabel(
     gyroActive: Boolean,
     scrollLocked: Boolean,
     niriGestureMode: Boolean,
+    compositorLabel: String,
     modifier: Modifier = Modifier,
 ) {
     Text(
         text = when {
             gyroActive -> "GYRO AIR-MOUSE · 1F SCROLL"
             scrollLocked -> "1F SCROLL LOCKED"
-            niriGestureMode -> "NIRI SWIPE MODE · 1F L/R/U/D"
+            niriGestureMode -> "$compositorLabel SWIPE MODE · 1F L/R/U/D"
             else -> hudState.lastGestureLabel
         },
         color = if (gyroActive || scrollLocked || niriGestureMode) CeVColors.Amber else CeVColors.TextSecondary,

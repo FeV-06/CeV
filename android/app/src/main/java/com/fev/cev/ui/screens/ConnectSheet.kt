@@ -332,7 +332,7 @@ fun ConnectSheet(
                     )
                     Text(
                         text = buildString {
-                            append(if (d.niri) "Niri IPC ready" else "uinput only")
+                            append(if (d.niri) "WM IPC ready" else "uinput only")
                             if (d.pairing) append(" · PAIRING OPEN")
                         },
                         color = CeVColors.TextSecondary,
