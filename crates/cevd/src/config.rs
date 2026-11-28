@@ -20,6 +20,11 @@ pub enum MacroAction {
     SpawnSh {
         cmd: String,
     },
+    Hypr {
+        dispatcher: String,
+        #[serde(default)]
+        arg: Option<String>,
+    },
     Text {
         text: String,
     },

@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use cev_proto::crypto::decode_hex_32;
 
+use crate::compositor::{CompositorKind, detect_compositor};
 use crate::config::{CeVConfig, control_socket_path, load_or_create_config, load_or_create_psk};
-use crate::niri_ipc::{NiriClient, find_niri_socket};
+use crate::hypr_ipc::HyprClient;
 use crate::server::{
     detect_lan_ips, find_adb_bin, print_pairing_banner, read_hostname, run_server,
 };
@@ -228,7 +229,7 @@ pub fn run_setup(opts: SetupOptions) -> i32 {
         cfg.port = p;
     }
 
-    println!("=== CeV Arch + Niri Setup ===");
+    println!("=== CeV Arch + Niri / Hyprland Setup ===");
     println!("Host: {}  Port: {} (UDP+TCP), discovery UDP {}", read_hostname(), cfg.port, cfg.discovery_port);
     println!();
 
@@ -257,19 +258,38 @@ pub fn run_setup(opts: SetupOptions) -> i32 {
         }
     }
 
-    // 2. Niri IPC
-    let niri_sock = find_niri_socket();
-    let niri_ok = NiriClient::new().is_available();
-    if niri_ok {
-        println!(
-            "[OK]   Niri IPC: {}",
-            niri_sock
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "connected".into())
-        );
-    } else {
-        core_ok = false;
-        println!("[FAIL] Niri IPC: $NIRI_SOCKET not found (run inside an active Niri Wayland session)");
+    // 2. Compositor IPC (Niri or Hyprland)
+    let (wm_kind, wm_sock) = detect_compositor();
+    match wm_kind {
+        CompositorKind::Niri => {
+            println!(
+                "[OK]   Compositor IPC: Niri ({})",
+                wm_sock
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "connected".into())
+            );
+        }
+        CompositorKind::Hyprland => {
+            let mode = if HyprClient::new().is_lua_mode() {
+                "Lua"
+            } else {
+                "conf"
+            };
+            println!(
+                "[OK]   Compositor IPC: Hyprland [{mode}] ({})",
+                wm_sock
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "connected".into())
+            );
+        }
+        CompositorKind::None => {
+            println!(
+                "[WARN] Compositor IPC: neither Niri ($NIRI_SOCKET) nor Hyprland ($HYPRLAND_INSTANCE_SIGNATURE) found"
+            );
+            println!(
+                "       Trackpad/keyboard uinput still works; run inside Niri or Hyprland for workspace deck & gyro centering"
+            );
+        }
     }
 
     // 3. Desktop runtime tools

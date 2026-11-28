@@ -1,11 +1,9 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Mutex;
 
 use cev_proto::niri::NiriActionId;
 use niri_ipc::socket::Socket;
-use niri_ipc::state::{EventStreamState, EventStreamStatePart};
+use niri_ipc::state::EventStreamState;
 use niri_ipc::{
     Action, LayoutSwitchTarget, OutputAction, Request, Response, SizeChange, Transform,
     WorkspaceReferenceArg,
@@ -42,16 +40,20 @@ pub struct MacroSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct NiriSnapshot {
     pub niri_available: bool,
+    #[serde(default)]
+    pub compositor: String,
     pub overview_open: bool,
     pub workspaces: Vec<WorkspaceInfo>,
     pub focused_window: Option<FocusedWindowInfo>,
     pub macros: Vec<MacroSummary>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 pub fn find_niri_socket() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("NIRI_SOCKET") {
         let pb = PathBuf::from(p);
-        if pb.exists() {
+        if pb.exists() && std::os::unix::net::UnixStream::connect(&pb).is_ok() {
             return Some(pb);
         }
     }
@@ -61,7 +63,10 @@ pub fn find_niri_socket() -> Option<PathBuf> {
         let name = entry.file_name();
         let s = name.to_string_lossy();
         if s.starts_with("niri.") && s.ends_with(".sock") {
-            return Some(entry.path());
+            let p = entry.path();
+            if std::os::unix::net::UnixStream::connect(&p).is_ok() {
+                return Some(p);
+            }
         }
     }
     None
@@ -77,10 +82,6 @@ impl NiriClient {
         Self {
             sock: Mutex::new(sock),
         }
-    }
-
-    pub fn is_available(&self) -> bool {
-        find_niri_socket().is_some()
     }
 
     pub fn send_request(&self, req: Request) -> Result<Response, String> {
@@ -348,6 +349,12 @@ pub fn map_action(id: NiriActionId, arg_i32: i32, arg_str: &str) -> Result<Actio
         NiriActionId::OutputTransform => {
             return Err("OutputTransform handled via Request::Output".into());
         }
+        NiriActionId::ToggleSpecialWorkspace => Action::ToggleOverview {},
+        NiriActionId::MoveToSpecialWorkspace => Action::MoveWindowToWorkspaceDown { focus: false },
+        NiriActionId::PinWindow => Action::ToggleWindowFloating { id: None },
+        NiriActionId::CycleNextWindow => Action::FocusWindowDown {},
+        NiriActionId::CyclePrevWindow => Action::FocusWindowUp {},
+        NiriActionId::ToggleSplit => Action::SwitchPresetColumnWidth {},
     })
 }
 
@@ -389,6 +396,12 @@ pub fn map_named_action(name: &str, arg: Option<&str>) -> Result<Action, String>
         "power-off-monitors" => NiriActionId::PowerOffMonitors,
         "power-on-monitors" => NiriActionId::PowerOnMonitors,
         "spawn-sh" => NiriActionId::SpawnSh,
+        "toggle-special-workspace" => NiriActionId::ToggleSpecialWorkspace,
+        "move-to-special-workspace" => NiriActionId::MoveToSpecialWorkspace,
+        "pin-window" => NiriActionId::PinWindow,
+        "cycle-next-window" => NiriActionId::CycleNextWindow,
+        "cycle-prev-window" => NiriActionId::CyclePrevWindow,
+        "toggle-split" => NiriActionId::ToggleSplit,
         other => return Err(format!("unknown niri action: {other}")),
     };
     let arg_i32 = arg_str.parse::<i32>().unwrap_or(0);
@@ -430,6 +443,11 @@ pub fn build_snapshot(
 
     NiriSnapshot {
         niri_available,
+        compositor: if niri_available {
+            "niri".into()
+        } else {
+            "none".into()
+        },
         overview_open: state.overview.is_open,
         workspaces,
         focused_window,
@@ -440,6 +458,17 @@ pub fn build_snapshot(
                 label: m.label.clone(),
             })
             .collect(),
+        capabilities: if niri_available {
+            vec![
+                "overview".into(),
+                "columns".into(),
+                "output_transform".into(),
+                "dpms".into(),
+                "screenshot".into(),
+            ]
+        } else {
+            vec![]
+        },
     }
 }
 
@@ -454,103 +483,4 @@ pub fn unpack_center_norm(packed: u64) -> (i32, i32) {
         (packed >> 32) as u32 as i32,
         (packed & 0xFFFF_FFFF) as u32 as i32,
     )
-}
-
-pub fn spawn_niri_watcher(
-    macros: Vec<MacroDef>,
-    latest_json: Arc<Mutex<String>>,
-    cached_center: Arc<AtomicU64>,
-    on_update: Arc<dyn Fn(&str) + Send + Sync>,
-) {
-    std::thread::Builder::new()
-        .name("cev-niri-watch".into())
-        .spawn(move || {
-            let helper = NiriClient::new();
-            loop {
-                let Some(path) = find_niri_socket() else {
-                    cached_center.store(pack_center_norm(32767, 32767), Ordering::Relaxed);
-                    let snap = NiriSnapshot {
-                        niri_available: false,
-                        overview_open: false,
-                        workspaces: vec![],
-                        focused_window: None,
-                        macros: macros
-                            .iter()
-                            .map(|m| MacroSummary {
-                                name: m.name.clone(),
-                                label: m.label.clone(),
-                            })
-                            .collect(),
-                    };
-                    if let Ok(json) = serde_json::to_string(&snap) {
-                        if let Ok(mut g) = latest_json.lock() {
-                            *g = json.clone();
-                        }
-                        on_update(&json);
-                    }
-                    std::thread::sleep(Duration::from_secs(2));
-                    continue;
-                };
-
-                let (nx, ny) = helper.focused_output_center_norm();
-                cached_center.store(pack_center_norm(nx, ny), Ordering::Relaxed);
-
-                let Ok(mut sock) = Socket::connect_to(&path) else {
-                    std::thread::sleep(Duration::from_secs(1));
-                    continue;
-                };
-                if !matches!(sock.send(Request::EventStream), Ok(Ok(Response::Handled))) {
-                    std::thread::sleep(Duration::from_secs(1));
-                    continue;
-                }
-
-                let mut state = EventStreamState::default();
-                let mut read_event = sock.read_events();
-                while let Ok(ev) = read_event() {
-                    let refresh_center = matches!(
-                        ev,
-                        niri_ipc::Event::WorkspacesChanged { .. }
-                            | niri_ipc::Event::WorkspaceActivated { .. }
-                            | niri_ipc::Event::WindowFocusChanged { .. }
-                            | niri_ipc::Event::ConfigLoaded { .. }
-                    );
-                    let relevant = matches!(
-                        ev,
-                        niri_ipc::Event::WorkspacesChanged { .. }
-                            | niri_ipc::Event::WorkspaceActivated { .. }
-                            | niri_ipc::Event::WorkspaceUrgencyChanged { .. }
-                            | niri_ipc::Event::WorkspaceActiveWindowChanged { .. }
-                            | niri_ipc::Event::WindowsChanged { .. }
-                            | niri_ipc::Event::WindowOpenedOrChanged { .. }
-                            | niri_ipc::Event::WindowClosed { .. }
-                            | niri_ipc::Event::WindowFocusChanged { .. }
-                            | niri_ipc::Event::OverviewOpenedOrClosed { .. }
-                    );
-                    state.apply(ev);
-                    if refresh_center {
-                        let (nx, ny) = helper.focused_output_center_norm();
-                        cached_center.store(pack_center_norm(nx, ny), Ordering::Relaxed);
-                    }
-                    if relevant {
-                        let snap = build_snapshot(&state, true, &macros);
-                        if let Ok(json) = serde_json::to_string(&snap) {
-                            let changed = {
-                                let mut g = latest_json.lock().unwrap();
-                                if *g != json {
-                                    *g = json.clone();
-                                    true
-                                } else {
-                                    false
-                                }
-                            };
-                            if changed {
-                                on_update(&json);
-                            }
-                        }
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
-        })
-        .expect("spawn niri watcher");
 }

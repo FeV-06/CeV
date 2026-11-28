@@ -2,13 +2,15 @@
 pkgname=cev
 pkgver=0.2.0
 pkgrel=1
-pkgdesc="Ultra-low-latency remote trackpad, keyboard, gyro air-mouse, and Niri deck daemon"
+pkgdesc="Ultra-low-latency remote trackpad, keyboard, gyro air-mouse, and Niri/Hyprland deck daemon"
 arch=('x86_64' 'aarch64')
 url="https://github.com/FeV-06/CeV"
 license=('MIT')
-depends=('niri' 'wl-clipboard' 'wireplumber' 'playerctl' 'libpulse')
+depends=('wl-clipboard' 'wireplumber' 'playerctl' 'libpulse')
 makedepends=('cargo' 'rust')
 optdepends=(
+    'niri: Niri compositor IPC & workspace deck'
+    'hyprland: Hyprland compositor IPC & workspace deck'
     'android-tools: USB adb reverse tunnel support'
     'wtype: non-ASCII Unicode typing fallback'
     'firewalld: LAN port management'

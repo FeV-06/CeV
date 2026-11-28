@@ -16,10 +16,11 @@ use cev_proto::wire::{DISCOVERY_MAGIC, Frame};
 use cev_proto::{MAX_PACKET_SIZE, PROTO_VERSION};
 use serde::Serialize;
 
+use crate::compositor::{CompositorClient, spawn_compositor_watcher};
 use crate::config::{CeVConfig, MacroAction, MacroDef, control_socket_path};
 use crate::input_watch::{spawn_physical_input_watcher, spawn_wayland_im_watcher};
 use crate::media::{execute_media_control, spawn_media_watcher};
-use crate::niri_ipc::{NiriClient, pack_center_norm, spawn_niri_watcher, unpack_center_norm};
+use crate::niri_ipc::{pack_center_norm, unpack_center_norm};
 use crate::uinput_dev::{VirtualInput, parse_combo_string};
 
 pub const PAIR_MAGIC: u8 = 0xCE;
@@ -48,7 +49,7 @@ pub struct SharedState {
     pub psk: [u8; 32],
     pub cipher: SessionCipher,
     pub uinput: Mutex<VirtualInput>,
-    pub niri: NiriClient,
+    pub compositor: CompositorClient,
     pub macros: HashMap<String, MacroDef>,
     pub latest_niri_json: Arc<Mutex<String>>,
     pub latest_media_json: Arc<Mutex<String>>,
@@ -307,16 +308,16 @@ impl SharedState {
                 arg_i32,
                 arg_str,
             } => {
-                if let Err(e) = self.niri.execute_id(action, arg_i32, arg_str) {
-                    eprintln!("[cevd] niri action {action:?} failed: {e}");
+                if let Err(e) = self.compositor.execute_id(action, arg_i32, arg_str) {
+                    eprintln!("[cevd] wm action {action:?} failed: {e}");
                 }
             }
             Frame::MacroTrigger { name } => {
                 if let Some(m) = self.macros.get(name) {
                     match &m.action {
                         MacroAction::Niri { action, arg } => {
-                            if let Err(e) = self.niri.execute_named(action, arg.as_deref()) {
-                                eprintln!("[cevd] macro {name} niri failed: {e}");
+                            if let Err(e) = self.compositor.execute_named(action, arg.as_deref()) {
+                                eprintln!("[cevd] macro {name} wm failed: {e}");
                             }
                         }
                         MacroAction::Combo { keys } => {
@@ -327,11 +328,15 @@ impl SharedState {
                             }
                         }
                         MacroAction::SpawnSh { cmd } => {
-                            let _ = self.niri.execute_id(
-                                cev_proto::niri::NiriActionId::SpawnSh,
-                                0,
-                                cmd,
-                            );
+                            if let Err(e) = self.compositor.spawn_sh(cmd) {
+                                eprintln!("[cevd] macro {name} spawn_sh failed: {e}");
+                            }
+                        }
+                        MacroAction::Hypr { dispatcher, arg } => {
+                            if let Err(e) = self.compositor.dispatch_hypr(dispatcher, arg.as_deref())
+                            {
+                                eprintln!("[cevd] macro {name} hypr failed: {e}");
+                            }
                         }
                         MacroAction::Text { text } => {
                             self.type_text_nonblocking(text);
@@ -340,7 +345,7 @@ impl SharedState {
                 }
             }
             Frame::Ping { client_ts_us } => {
-                let caps = if self.niri.is_available() { 1 } else { 0 };
+                let caps = if self.compositor.is_available() { 1 } else { 0 };
                 let mut plain = [0u8; 16];
                 if let Ok(plen) = (Frame::Pong { client_ts_us, caps }).encode(&mut plain) {
                     let mut sealed = [0u8; 64];
@@ -365,11 +370,11 @@ impl SharedState {
             } => {
                 eprintln!("[cevd] client hello: {client_name} (sid={session_id:#x})");
                 if let Some(tx) = reply_tx {
-                    let caps = if self.niri.is_available() { 1 } else { 0 };
+                    let caps = if self.compositor.is_available() { 1 } else { 0 };
                     let mut plain = [0u8; 300];
                     if let Ok(plen) = (Frame::Welcome {
                         server_name: &self.hostname,
-                        niri_available: self.niri.is_available(),
+                        niri_available: self.compositor.is_available(),
                         caps,
                     })
                     .encode(&mut plain)
@@ -723,7 +728,7 @@ pub fn run_server(
         cfg.natural_scroll,
     )
     .map_err(|e| format!("failed to open /dev/uinput: {e} (is user in `input` group?)"))?;
-    let niri = NiriClient::new();
+    let compositor = CompositorClient::new();
     let mut macros = HashMap::new();
     for m in &cfg.macros {
         macros.insert(m.name.clone(), m.clone());
@@ -739,7 +744,7 @@ pub fn run_server(
         psk,
         cipher: SessionCipher::new(&psk, 2),
         uinput: Mutex::new(uinput),
-        niri,
+        compositor,
         macros,
         latest_niri_json: latest_niri_json.clone(),
         latest_media_json: latest_media_json.clone(),
@@ -758,22 +763,22 @@ pub fn run_server(
         print_pairing_banner(&state.hostname, cfg.port, &psk, Some(&pin));
     } else {
         eprintln!(
-            "[cevd] listening on 0.0.0.0:{} (UDP+TCP), discovery={}, niri={}, auto_adb={}",
+            "[cevd] listening on 0.0.0.0:{} (UDP+TCP), discovery={}, wm={}, auto_adb={}",
             cfg.port,
             if cfg.discoverable {
                 format!("udp:{}", cfg.discovery_port)
             } else {
                 "off".into()
             },
-            state.niri.is_available(),
+            state.compositor.active_kind().as_str(),
             auto_adb
         );
     }
 
-    // Niri live state watcher
+    // Compositor live state watcher (Niri or Hyprland)
     {
         let st = state.clone();
-        spawn_niri_watcher(
+        spawn_compositor_watcher(
             cfg.macros.clone(),
             latest_niri_json,
             cached_center,
@@ -942,7 +947,7 @@ fn spawn_discovery_responder(state: Arc<SharedState>) {
                         magic: "CEV_DISC_V1",
                         name: &state.hostname,
                         port: state.cfg.port,
-                        niri: state.niri.is_available(),
+                        niri: state.compositor.is_available(),
                         pairing: state.is_pairing_active(),
                         proto: PROTO_VERSION,
                     };
@@ -1003,7 +1008,8 @@ fn handle_ctl_conn(state: &SharedState, mut stream: UnixStream) {
             "ok": true,
             "hostname": state.hostname,
             "port": state.cfg.port,
-            "niri": state.niri.is_available(),
+            "niri": state.compositor.is_available(),
+            "compositor": state.compositor.active_kind().as_str(),
             "tcp_clients": clients,
             "pairing": state.is_pairing_active(),
         });
@@ -1420,7 +1426,7 @@ mod tests {
             psk,
             cipher: SessionCipher::new(&psk, 2),
             uinput: Mutex::new(uinput),
-            niri: NiriClient::new(),
+            compositor: CompositorClient::new(),
             macros: HashMap::new(),
             latest_niri_json: Arc::new(Mutex::new(String::new())),
             latest_media_json: Arc::new(Mutex::new(String::new())),
@@ -1685,7 +1691,7 @@ mod tests {
             psk,
             cipher: SessionCipher::new(&psk, 2),
             uinput: Mutex::new(uinput),
-            niri: NiriClient::new(),
+            compositor: CompositorClient::new(),
             macros: HashMap::new(),
             latest_niri_json: Arc::new(Mutex::new("{\"niri_available\":true}".into())),
             latest_media_json: Arc::new(Mutex::new("{\"volume_pct\":55}".into())),

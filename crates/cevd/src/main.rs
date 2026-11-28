@@ -1,4 +1,6 @@
+mod compositor;
 mod config;
+mod hypr_ipc;
 mod input_watch;
 mod media;
 mod niri_ipc;
@@ -14,10 +16,10 @@ use std::process::Command;
 use cev_proto::crypto::decode_hex_32;
 use clap::{Parser, Subcommand};
 
+use crate::compositor::{CompositorKind, detect_compositor};
 use crate::config::{
     config_dir, control_socket_path, load_or_create_config, load_or_create_psk, rotate_psk,
 };
-use crate::niri_ipc::{NiriClient, find_niri_socket};
 use crate::server::{
     detect_lan_ips, find_adb_bin, print_pairing_banner, read_hostname, run_server,
 };
@@ -27,7 +29,7 @@ use crate::uinput_dev::VirtualInput;
 #[command(
     name = "cevd",
     version,
-    about = "CeV ultra-low-latency remote input daemon for Arch + Niri"
+    about = "CeV ultra-low-latency remote input daemon for Arch + Niri / Hyprland"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -308,8 +310,7 @@ fn main() {
                 .write(true)
                 .open("/dev/uinput")
                 .is_ok();
-            let niri_sock = find_niri_socket();
-            let niri_ok = NiriClient::new().is_available();
+            let (wm_kind, wm_sock) = detect_compositor();
             let ips = detect_lan_ips();
             println!("CeV Status");
             println!("  Host:        {}", read_hostname());
@@ -323,9 +324,13 @@ fn main() {
                 if uinput_ok { "OK (rw)" } else { "DENIED" }
             );
             println!(
-                "  Niri IPC:    {} ({})",
-                if niri_ok { "OK" } else { "NOT FOUND" },
-                niri_sock
+                "  Compositor:  {} ({})",
+                if wm_kind != CompositorKind::None {
+                    wm_kind.display_name()
+                } else {
+                    "NONE"
+                },
+                wm_sock
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "-".into())
             );
@@ -374,8 +379,14 @@ fn main() {
             });
             drop(ui);
             println!("uinput virtual mouse + keyboard: OK");
-            let niri = NiriClient::new();
-            println!("niri IPC available: {}", niri.is_available());
+            let (wm_kind, wm_sock) = detect_compositor();
+            println!(
+                "compositor IPC: {} ({})",
+                wm_kind.display_name(),
+                wm_sock
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "-".into())
+            );
         }
     }
 }
