@@ -293,6 +293,7 @@ object NiriActions {
     const val FOCUS_WORKSPACE_DOWN = 71
     const val FOCUS_WORKSPACE_PREVIOUS = 72
     const val FOCUS_WORKSPACE_INDEX = 73
+    const val FOCUS_WORKSPACE_NAME = 74
     const val MOVE_WINDOW_TO_WORKSPACE_UP = 75
     const val MOVE_WINDOW_TO_WORKSPACE_DOWN = 76
     const val MOVE_COLUMN_TO_WORKSPACE_UP = 78

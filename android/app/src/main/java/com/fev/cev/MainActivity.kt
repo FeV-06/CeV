@@ -391,6 +391,10 @@ private fun CeVRoot(activity: MainActivity) {
     fun connectTo(host: SavedHost) {
         if (activeHost?.id != host.id) {
             NativeCore.nativeClearPendingActions()
+            telemetry.rttMs = null
+            telemetry.niriSnapshot = NiriSnapshot()
+            telemetry.mediaSnapshot = MediaSnapshot()
+            telemetry.activeWindowId = 0L
         }
         manualDisconnect = false
         idleDisconnected = false
@@ -549,6 +553,9 @@ private fun CeVRoot(activity: MainActivity) {
                         if (reason == "manual" || CeVKeepAliveService.manualDisconnectRequested.getAndSet(false)) {
                             manualDisconnect = true
                             idleDisconnected = false
+                            telemetry.niriSnapshot = NiriSnapshot()
+                            telemetry.mediaSnapshot = MediaSnapshot()
+                            telemetry.activeWindowId = 0L
                         } else if (reason == "idle" || CeVKeepAliveService.idleDisconnectedByService.getAndSet(false)) {
                             idleDisconnected = true
                         }
@@ -691,6 +698,9 @@ private fun CeVRoot(activity: MainActivity) {
                     isConnected = false
                     connectedHostId = null
                     telemetry.rttMs = null
+                    telemetry.niriSnapshot = NiriSnapshot()
+                    telemetry.mediaSnapshot = MediaSnapshot()
+                    telemetry.activeWindowId = 0L
                 },
                 onSaveHost = { h ->
                     val updated = (savedHosts.filterNot { it.id == h.id } + h)
@@ -972,7 +982,11 @@ private fun WorkspaceStrip(
                         )
                         .clickable {
                             if (haptics) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                            NativeCore.sendNiriAction(NiriActions.FOCUS_WORKSPACE_INDEX, ws.idx, "")
+                            if (!ws.name.isNullOrBlank()) {
+                                NativeCore.sendNiriAction(NiriActions.FOCUS_WORKSPACE_NAME, 0, ws.name)
+                            } else {
+                                NativeCore.sendNiriAction(NiriActions.FOCUS_WORKSPACE_INDEX, ws.idx, "")
+                            }
                         }
                         .padding(horizontal = 9.dp, vertical = 4.dp),
                 ) {

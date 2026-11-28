@@ -128,6 +128,7 @@ pub enum HyprOverviewKind {
 
 pub struct HyprClient {
     lua_mode: AtomicU8,
+    last_socket: Mutex<Option<PathBuf>>,
     socket_override: Option<PathBuf>,
 }
 
@@ -135,6 +136,7 @@ impl HyprClient {
     pub fn new() -> Self {
         Self {
             lua_mode: AtomicU8::new(MODE_UNKNOWN),
+            last_socket: Mutex::new(None),
             socket_override: None,
         }
     }
@@ -143,15 +145,24 @@ impl HyprClient {
     pub fn with_socket_path(path: PathBuf) -> Self {
         Self {
             lua_mode: AtomicU8::new(MODE_UNKNOWN),
+            last_socket: Mutex::new(None),
             socket_override: Some(path),
         }
     }
 
     fn resolve_socket(&self) -> Option<PathBuf> {
-        if let Some(ref p) = self.socket_override {
-            return Some(p.clone());
+        let resolved = if let Some(ref p) = self.socket_override {
+            Some(p.clone())
+        } else {
+            find_hypr_socket()
+        };
+        if let Ok(mut last) = self.last_socket.lock() {
+            if *last != resolved {
+                *last = resolved.clone();
+                self.lua_mode.store(MODE_UNKNOWN, Ordering::Relaxed);
+            }
         }
-        find_hypr_socket()
+        resolved
     }
 
     pub fn is_available(&self) -> bool {
@@ -162,18 +173,22 @@ impl HyprClient {
         let sock_path = self
             .resolve_socket()
             .ok_or_else(|| "Hyprland socket not found".to_string())?;
-        let mut stream =
-            UnixStream::connect(&sock_path).map_err(|e| format!("hypr connect: {e}"))?;
+        let mut stream = UnixStream::connect(&sock_path).map_err(|e| {
+            self.lua_mode.store(MODE_UNKNOWN, Ordering::Relaxed);
+            format!("hypr connect: {e}")
+        })?;
         let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
         let _ = stream.set_write_timeout(Some(Duration::from_millis(1200)));
-        stream
-            .write_all(req.as_bytes())
-            .map_err(|e| format!("hypr write: {e}"))?;
+        stream.write_all(req.as_bytes()).map_err(|e| {
+            self.lua_mode.store(MODE_UNKNOWN, Ordering::Relaxed);
+            format!("hypr write: {e}")
+        })?;
         let _ = stream.shutdown(Shutdown::Write);
         let mut resp = String::new();
-        stream
-            .read_to_string(&mut resp)
-            .map_err(|e| format!("hypr read: {e}"))?;
+        stream.read_to_string(&mut resp).map_err(|e| {
+            self.lua_mode.store(MODE_UNKNOWN, Ordering::Relaxed);
+            format!("hypr read: {e}")
+        })?;
         Ok(resp)
     }
 
@@ -901,19 +916,24 @@ pub fn build_snapshot_from_values(
     if let Some(arr) = workspaces.as_array() {
         for w in arr {
             let raw_id = w.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-            if raw_id <= 0 {
+            let raw_name = w.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if raw_id == 0 || raw_name.starts_with("special:") {
                 continue;
             }
-            let name = w
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .filter(|s| !s.is_empty() && s != &raw_id.to_string());
+            let name = if raw_name.is_empty() || raw_name == raw_id.to_string() {
+                None
+            } else {
+                Some(raw_name.to_string())
+            };
             let output = w
                 .get("monitor")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            let idx = raw_id.clamp(1, 255) as u8;
+            let idx = if raw_id > 0 {
+                raw_id.clamp(1, 255) as u8
+            } else {
+                0
+            };
             ws_list.push((
                 raw_id,
                 WorkspaceInfo {
@@ -928,7 +948,19 @@ pub fn build_snapshot_from_values(
             ));
         }
     }
-    ws_list.sort_by_key(|(raw_id, _)| *raw_id);
+    ws_list.sort_by(|(id_a, wa), (id_b, wb)| {
+        let a_named = *id_a < 0;
+        let b_named = *id_b < 0;
+        a_named
+            .cmp(&b_named)
+            .then_with(|| {
+                if a_named {
+                    wa.name.cmp(&wb.name)
+                } else {
+                    id_a.cmp(id_b)
+                }
+            })
+    });
     let workspaces_out: Vec<WorkspaceInfo> = ws_list.into_iter().map(|(_, w)| w).collect();
 
     let focused_window = active_win
@@ -1139,6 +1171,7 @@ mod tests {
         ]);
         let workspaces = serde_json::json!([
             { "id": -98, "name": "special:scratch", "monitor": "HDMI-A-1" },
+            { "id": -1337, "name": "web", "monitor": "HDMI-A-1" },
             { "id": 2, "name": "2", "monitor": "HDMI-A-1" },
             { "id": 1, "name": "1", "monitor": "HDMI-A-1" }
         ]);
@@ -1161,11 +1194,13 @@ mod tests {
         );
         assert!(snap.niri_available);
         assert_eq!(snap.compositor, "hyprland");
-        assert_eq!(snap.workspaces.len(), 2);
+        assert_eq!(snap.workspaces.len(), 3);
         assert_eq!(snap.workspaces[0].idx, 1);
         assert!(!snap.workspaces[0].is_focused);
         assert_eq!(snap.workspaces[1].idx, 2);
         assert!(snap.workspaces[1].is_focused);
+        assert_eq!(snap.workspaces[2].name.as_deref(), Some("web"));
+        assert_eq!(snap.workspaces[2].idx, 0);
         let fw = snap.focused_window.unwrap();
         assert_eq!(fw.id, 0x55a1b2c3d4e0);
         assert_eq!(fw.app_id.as_deref(), Some("kitty"));
