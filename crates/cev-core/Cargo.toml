@@ -1,0 +1,15 @@
+[package]
+name = "cev-core"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "cev_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+cev-proto = { path = "../cev-proto" }
+jni = "0.22"
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
