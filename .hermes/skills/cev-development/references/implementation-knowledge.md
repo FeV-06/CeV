@@ -6,7 +6,7 @@
 - `crates/cev-proto/src/crypto.rs` — `SessionCipher`, `ReplayWindow`, `peek_header`, `seal_into_session`, `open_in_place_any_session`, X25519 + HKDF pairing helpers.
 - `crates/cev-proto/src/wire.rs` — `Frame<'a>`, `MouseButton`, `MediaCmd`, `DISCOVERY_MAGIC = b"CEV_DISC_V1"`.
 - `crates/cev-proto/src/keycode.rs` — Linux evdev keycodes, `MOD_*` bitmasks, `ascii_to_evdev`, `android_keycode_to_evdev`.
-- `crates/cev-proto/src/niri.rs` — `NiriActionId` enum (`1..=120`).
+- `crates/cev-proto/src/niri.rs` — `NiriActionId` (`WmActionId` alias) enum (`1..=126`, incl. `121..=126` Hyprland special workspace/pin/cycle/split).
 - `crates/cev-core/src/lib.rs` — 28 JNI exports (`Java_com_fev_cev_nativecore_NativeCore_*`), `ClientSession`, `cev-cli-motion` coalescing thread (`0ms` wake + `6ms` pacing), zero-wakeup `cev-cli-tcp-tx/rx` & `eventfd`-woken `cev-cli-udp-rx`, persistent `EVENT_CHANNEL`, `PendingQueue` (`PENDING_ACTIONS`), LAN discovery, PIN pairing.
 - `crates/cevd/src/main.rs` — `clap` CLI (`serve`, `pair`, `adb`, `install-service`, `uninstall-service`, `status`, `setup`, `test-input`, `--version`).
 - `crates/cevd/src/setup.rs` — `cevd setup` Arch + Niri preflight doctor (`/dev/uinput`, `$NIRI_SOCKET`, runtime tools, `firewalld`, `cevd.service`, pairing QR/PIN).
@@ -14,7 +14,9 @@
 - `packaging/arch/` — AUR `PKGBUILD`, `cev.install`, `70-cev-uinput.rules`, `cev-uinput.conf`, `cevd.service`.
 - `crates/cevd/src/uinput_dev.rs` — `VirtualInput`, `emit_batch_one_syscall`, `pinch_zoom`, `move_cursor_chars`, `parse_combo_string`.
 - `crates/cevd/src/input_watch.rs` — `spawn_physical_input_watcher` (`/dev/input/event*` via `evdev` + `libc::poll`) and `spawn_wayland_im_watcher` (`zwp_input_method_v2` box-switch detector).
-- `crates/cevd/src/niri_ipc.rs` — `NiriClient`, `spawn_niri_watcher`, `rotate_focused_output`, `focused_output_center_norm`.
+- `crates/cevd/src/compositor.rs` — `CompositorKind`, `CompositorClient`, `spawn_compositor_watcher` (auto-detects Niri vs Hyprland vs generic `/dev/uinput` fallback).
+- `crates/cevd/src/hypr_ipc.rs` — `HyprClient` (`.socket.sock` + `.socket2.sock`, Lua `hl.dsp.*`/`eval` vs legacy `.conf` auto-detection, `parse_monitors_center_norm`, `build_snapshot_from_values`, `run_hypr_event_loop`).
+- `crates/cevd/src/niri_ipc.rs` — `NiriClient`, `NiriSnapshot` (`compositor`, `capabilities`), `rotate_focused_output`, `focused_output_center_norm`.
 - `crates/cevd/src/media.rs` — `pactl subscribe` + `playerctl --follow` + `Condvar` watcher (`query_media_snapshot`, `execute_media_control`, `spawn_media_watcher`).
 - `crates/cevd/src/config.rs` — `~/.config/cev/config.toml` (`CeVConfig`, `MacroDef`) and `~/.config/cev/key` (`0600` 64-char hex PSK).
 
@@ -36,7 +38,7 @@
 
 ## Build, Test & Runtime Commands
 
-- **Rust tests:** `cargo test --workspace` (10/10 tests: `cev-core` `pending_queue_coalesces_and_expires`, `cev-proto` 3, `cevd` 6: `firewall_port_check_detects_missing_ports`, `lan_ip_filtering_and_pairing_uri_formatting`, `e2e_pairing_tcp_and_udp_roundtrip`, `client_state_gates_broadcasts_and_resyncs`, `terminal_app_id_guard_and_move_cursor`, `pinch_zoom_lifecycle_and_release_all` against real `/dev/uinput`, TCP, and UDP).
+- **Rust tests:** `cargo test --workspace` (15/15 tests: `cev-core` 1, `cev-proto` 3, `cevd` 11 incl. `hypr_ipc` Lua/legacy formatting, scale+rotation monitor center, snapshot mapping, and mock Unix socket roundtrips).
 - **Android Rust `.so`:** `./scripts/build-rust-android.sh` → `android/app/src/main/jniLibs/arm64-v8a/libcev_core.so`.
 - **Full build:** `./scripts/build-all.sh` → `dist/cevd` + `dist/CeV-<versionName>.apk` (currently `dist/CeV-0.2.0.apk`, `versionCode = 2`).
 - **Install desktop binary safely while running:** `cp dist/cevd ~/.local/bin/cevd.new && chmod +x ~/.local/bin/cevd.new && mv ~/.local/bin/cevd.new ~/.local/bin/cevd` (avoids `Text file busy`).

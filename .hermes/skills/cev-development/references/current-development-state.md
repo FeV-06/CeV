@@ -14,21 +14,31 @@
     - `OnboardingScreen.kt`: 4-step hardware-instrument wizard (`AnimatedContent` + `BackHandler`, dot-matrix `HardwareLinkHero` schematic, unified terminal command block, QR hero stage, grouped permissions + live `Obsidian`/`AMOLED` theme swatches, `Canvas` gesture tiles + tactile mini keycaps + dot-matrix live test pad).
     - `MainActivity.kt` & `ConnectSheet.kt`: First-run onboarding launch, multi-IP fallback connect, `SCAN QR` + `RUN ONBOARDING GUIDE` in `ConnectSheet`.
     - `TrackpadScreen.kt`: Improved 2-finger pinch vs scroll disambiguation for both right-hand and left-hand pinches (`twoFingerPid0/1` symmetric vector math, `opposing` dot-product check, `6.5dp`/`8.5dp` pinch priority ahead of `10dp` parallel scroll after `35ms` settle, `180ms` scroll-to-pinch rescue promotion, `6.5f` pinch gain).
+- **Hyprland Compositor Support (2026-11-28):**
+  - **Protocol (`crates/cev-proto`):** Added `WmActionId` alias and action IDs `121..=126` (`ToggleSpecialWorkspace`, `MoveToSpecialWorkspace`, `PinWindow`, `CycleNextWindow`, `CyclePrevWindow`, `ToggleSplit`) + roundtrip tests.
+  - **Desktop (`crates/cevd` + `packaging/arch/`):**
+    - `hypr_ipc.rs`: Pure Unix `.socket.sock` + `.socket2.sock` client with zero subprocess polling; auto-detects Hyprland 0.56+/0.57+ Lua mode (`eval return 1` -> `dispatch hl.dsp.*` / `eval hl.monitor(...)`) vs legacy `.conf` mode (`dispatch ...` / `keyword monitor ...`); computes scale+transform-aware `focused_output_center_norm()`; maps `activewindow.class` + hex `address` for terminal `PULL` safety & per-window buffers; detects `ryoku:overview` / `hyprexpo` / `special:scratch` for overview and `ryoku-cmd-ryoshot` / `hyprshot` / `grimblast` / `grim` for screenshots; tracks `activespecial` for `overview_open`.
+    - `compositor.rs`: Unified `CompositorKind` (`Niri`, `Hyprland`, `None`), `CompositorClient`, and `spawn_compositor_watcher` (with `UnixStream::connect` liveness checks so stale sockets never shadow live sessions, plus detached `sh -c` `SpawnSh` fallback).
+    - `config.rs`, `server.rs`, `setup.rs`, `main.rs`, `packaging/arch/PKGBUILD`: Added `MacroAction::Hypr`, updated `cevd setup` / `status` / `test-input` for Niri + Hyprland + generic Wayland fallback, and moved `niri` from `depends` to `optdepends` alongside `hyprland`.
+  - **Android (`com.fev.cev`):**
+    - `CeVModels.kt` & `NativeCore.kt`: Extended `NiriSnapshot` with `compositor` + `capabilities` (`isHyprland`, `compositorLabel`) and added `121..=126` constants to `NiriActions`.
+    - `MainActivity.kt`, `TrackpadScreen.kt`, `NiriDeckScreen.kt`, `OnboardingScreen.kt`, `ConnectSheet.kt`: Dynamic `HYPR & MEDIA` / `NIRI & MEDIA` tab, `HYPR` / `NIRI` trackpad pill + quick-nav strip, Hyprland-native deck buttons (`SPLIT`, `GROUP`, `PIN`, `SCRATCH`, `→ SCRATCH`, `PREV WIN`, `NEXT WIN`), and updated onboarding/discovery copy.
 - **Versioning, Clean-Arch README, Private GitHub Repo & `v0.2.0` Release (2026-11-28):**
   - Assigned `0.2.0` across `Cargo.toml` (`Cargo.lock`), `android/app/build.gradle.kts` (`versionCode = 2`, `versionName = "0.2.0"`), `packaging/arch/PKGBUILD` (`pkgver=0.2.0`, `url="https://github.com/FeV-06/CeV"`, installs `LICENSE`), and `scripts/build-all.sh` (reads `versionName` dynamically).
-  - Added `cevd --version` via `clap`, `LICENSE` (MIT), `/android/local.properties` to `.gitignore`, and a clean-Arch first-time-user `README.md` (covering `pacman` deps, `/dev/uinput` udev + `modules-load.d`, `firewalld`, `cevd setup`, APK onboarding, gestures, config, and troubleshooting).
-  - Initialized git in `/home/fev/GitRepos/CeV`, committed systematically by subsystem, created private GitHub repo `FeV-06/CeV`, pushed `main` + tag `v0.2.0`, and published GitHub Release `v0.2.0` with `CeV-0.2.0.apk`.
+  - Added `cevd --version` via `clap`, `LICENSE` (MIT), `/android/local.properties` to `.gitignore`, and a clean-Arch first-time-user `README.md` (covering Niri + Hyprland, `pacman` deps, `/dev/uinput` udev + `modules-load.d`, `firewalld`, `cevd setup`, APK onboarding, gestures, config, and troubleshooting).
+  - Initialized git in `/home/fev/GitRepos/CeV`, created private GitHub repo `FeV-06/CeV`, pushed `v0.2.0` + published GitHub Release `v0.2.0` with `CeV-0.2.0.apk` (note: Hyprland commits are committed locally on `main` after `v0.2.0` and not yet pushed).
 - **Verification (2026-11-28):**
   - Live `adb shell dumpsys batterystats com.fev.cev` (`u0a398`, 4h 36m on battery, 1h 34m active foreground): Option B cut background/FGS drain to near zero (`CeVKeepAliveService` `10m 7s` total vs `14h 56m`, `Background: 51ms`, `cpu:bg=0.44 mAh`, `cpu:fgs=0.44 mAh`, `wakelock=13ms`, `WiFi Sleep=70.1%`, `0` held `WifiLock`s, `Sensor 4` unused); `200 mAh` of `224 mAh` was normal foreground OLED screen-on time, and the `13.4 mAh` (`1m 9s`) `camera:bg` leak caught in the dump was fixed in `QrScannerSheet.kt`.
-  - `cargo test --workspace`: **10/10 passed** (`cev-core` 1, `cev-proto` 3, `cevd` 6).
-  - `./scripts/build-all.sh`: clean release build (`dist/cevd` 1.9 MB `cevd 0.2.0`, `libcev_core.so` 730 KB `arm64-v8a`, `dist/CeV-0.2.0.apk` 2.5 MB R8-minified).
+  - `cargo test --workspace`: **15/15 passed** (`cev-core` 1, `cev-proto` 3, `cevd` 11 incl. mock Hyprland Lua & legacy `.conf` socket tests).
+  - `./scripts/build-all.sh`: clean release build (`dist/cevd` 2.0 MB `cevd 0.2.0`, `libcev_core.so` 730 KB `arm64-v8a`, `dist/CeV-0.2.0.apk` 2.5 MB R8-minified).
   - `unzip -l dist/CeV-0.2.0.apk` & `aapt dump badging`: verified `versionCode='2'`, `versionName='0.2.0'`, `CAMERA` permission, `libcev_core.so`, and zero Play Services/ML Kit `.so` bloat.
-  - `./dist/cevd setup --check` passed (`exit 0`); `bash -n packaging/arch/PKGBUILD packaging/arch/cev.install` passed.
-  - `~/.local/bin/cevd` updated atomically on disk (`0.2.0`).
+  - `./dist/cevd setup --check`, `./dist/cevd status`, `./dist/cevd test-input`, and `bash -n packaging/arch/PKGBUILD packaging/arch/cev.install` passed (`exit 0`).
+  - `~/.local/bin/cevd` updated atomically on disk (`0.2.0` with Hyprland support).
 - **Implementation plans saved:**
   - `/home/fev/GitRepos/CeV/.hermes/plans/2026-11-26_013000-live-keyboard-cursor-sync.md`
   - `/home/fev/GitRepos/CeV/.hermes/plans/2026-11-27_000000-battery-optimization-option-b.md`
   - `/home/fev/GitRepos/CeV/.hermes/plans/2026-11-28_021235-onboarding-and-qr-pairing.md`
+  - `/home/fev/GitRepos/CeV/.hermes/plans/2026-11-28_130000-hyprland-compositor-support.md`
 
 ## Completed & Verified on Host (2026-11-27)
 
@@ -57,6 +67,7 @@
    - Confirm `QrScannerSheet` releases CameraX cleanly (`0` `camera:bg` drain in `adb shell dumpsys batterystats com.fev.cev`).
    - Confirm symmetric left/right-hand 2-finger pinch-to-zoom and 2F scroll disambiguation on `TrackpadScreen`.
    - Confirm `cevd setup`, camera QR scan, and 4-step onboarding flow end-to-end.
+   - Confirm live Hyprland `0.57.0` session (`HYPR & MEDIA` deck, `HYPR` 1F swipe mode, `ryoku:overview` / `special:scratch`, `eval hl.monitor(...)` rotation, `GYRO` multi-monitor centering, and terminal `PULL` guard).
 
 ## Known External / OS Limitations
 

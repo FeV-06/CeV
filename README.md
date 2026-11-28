@@ -1,17 +1,17 @@
 # CeV
 
-Ultra-low-latency remote trackpad, keyboard, gyro air-mouse, media controller, and Niri compositor deck for **Arch Linux + Niri** and **Android**.
+Ultra-low-latency remote trackpad, keyboard, gyro air-mouse, media controller, and compositor deck for **Arch Linux (Niri & Hyprland)** and **Android**.
 
-CeV pairs a zero-allocation Rust binary protocol (`0xC2` ChaCha20-Poly1305 AEAD over unbuffered UDP + `TCP_NODELAY`) with direct Linux `/dev/uinput` kernel injection and `$NIRI_SOCKET` IPC on the desktop, and an unbuffered 240Hz+ multi-touch + gyro Jetpack Compose client on Android.
+CeV pairs a zero-allocation Rust binary protocol (`0xC2` ChaCha20-Poly1305 AEAD over unbuffered UDP + `TCP_NODELAY`) with direct Linux `/dev/uinput` kernel injection and native compositor IPC (`$NIRI_SOCKET` or Hyprland `.socket.sock` / `.socket2.sock`) on the desktop, and an unbuffered 240Hz+ multi-touch + gyro Jetpack Compose client on Android.
 
 ---
 
 ## Features
 
-- **240Hz+ Unbuffered Trackpad:** Sub-pixel Q12.4 pointer motion, 1-finger tap (`LMB`), double-tap-and-hold drag, 2-finger tap (`RMB`), 2-finger smooth scroll (`REL_WHEEL_HI_RES`), 2-finger pinch-to-zoom, 3-finger left/right column focus, and an inline sensitivity drawer.
-- **Gyro Air-Mouse:** Centers the cursor on the focused Niri monitor whenever `GYRO` activates, tracks device orientation at 125Hz, and turns 1-finger trackpad drags into vertical scroll while active.
+- **240Hz+ Unbuffered Trackpad:** Sub-pixel Q12.4 pointer motion, 1-finger tap (`LMB`), double-tap-and-hold drag, 2-finger tap (`RMB`), 2-finger smooth scroll (`REL_WHEEL_HI_RES`), 2-finger pinch-to-zoom, 3-finger left/right focus swipes, and an inline sensitivity drawer.
+- **Gyro Air-Mouse:** Centers the cursor on the focused monitor whenever `GYRO` activates, tracks device orientation at 125Hz, and turns 1-finger trackpad drags into vertical scroll while active.
 - **Full Keyboard + Live IME Bridge:** Tactile QWERTY + F1–F12 / Media row, sticky `SUPER` / `CTRL` / `ALT` / `SHIFT` modifiers (tap to latch, double-tap to lock `*`), and an Android IME bar (`LIVE` / `LINE`) with a tappable cursor and `PULL` / `SYNC` for GUI text fields.
-- **Niri Compositor Deck & Media Strip:** Live workspace strip, focused window readout, Focus/Move D-pads, column/window sizing, display rotation (`0°` / `90°` / `180°` / `270°` / `Cycle`), screenshots, monitor power, PipeWire volume (`0–150%`) + mute + mic mute, MPRIS playback controls, and custom macros from `~/.config/cev/config.toml`.
+- **Niri & Hyprland Compositor Deck + Media Strip:** Live workspace strip, focused window readout, Focus/Move D-pads, layout/window sizing, display rotation (`0°` / `90°` / `180°` / `270°` / `Cycle`), screenshots, monitor power (`DPMS`), Hyprland scratchpad (`SCRATCH` / `→ SCRATCH`) & split/pin controls, PipeWire volume (`0–150%`) + mute + mic mute, MPRIS playback controls, and custom macros from `~/.config/cev/config.toml`.
 - **Offline QR & PIN Pairing:** Scan the terminal QR code locally with CameraX + ZXing (no Google Play Services required), pair over LAN auto-discovery with a 6-digit X25519 PIN, or connect over USB (`adb reverse`).
 - **Demand-Driven Battery Optimization:** 30-second foreground and background-grace idle disconnect, automatic wake-and-replay of your tap/gesture on reconnect, adaptive 120Hz boost only during active touch/gyro, and Obsidian Studio (`#0C0A09`) + AMOLED Stealth (`#000000`) themes.
 
@@ -19,14 +19,16 @@ CeV pairs a zero-allocation Rust binary protocol (`0xC2` ChaCha20-Poly1305 AEAD 
 
 ## Requirements
 
-### Desktop (Arch Linux + Niri)
+### Desktop (Arch Linux + Niri / Hyprland)
 
-- **OS & Compositor:** Arch Linux running `niri` (`$NIRI_SOCKET` active)
-- **Required runtime packages:** `niri`, `wl-clipboard`, `wireplumber`, `playerctl`, `libpulse`
+- **OS & Compositor:** Arch Linux running `niri` (`$NIRI_SOCKET`) or `hyprland` (`$HYPRLAND_INSTANCE_SIGNATURE`, supports both Hyprland 0.56+ Lua `hl.dsp.*` and legacy `.conf` dispatchers; other Wayland compositors still work in `/dev/uinput` mouse/keyboard mode)
+- **Required runtime packages:** `wl-clipboard`, `wireplumber`, `playerctl`, `libpulse`
+- **Compositor (pick one):** `niri` or `hyprland`
 - **Build dependencies (if building from source):** `rust`, `cargo`
 - **Optional packages:**
   - `android-tools` — USB `adb reverse` tunnel mode (`--auto-adb`)
   - `wtype` — non-ASCII Unicode typing fallback
+  - `ryoku-cmd-ryoshot` / `hyprshot` / `grimblast` / `grim` — screenshot capture on Hyprland
   - `firewalld` — if you manage LAN firewall rules with `firewalld`
 
 ### Phone (Android)
@@ -38,18 +40,19 @@ CeV pairs a zero-allocation Rust binary protocol (`0xC2` ChaCha20-Poly1305 AEAD 
 
 ## Clean Arch Linux Install Guide
 
-Follow these steps on a fresh Arch Linux + Niri installation.
+Follow these steps on a fresh Arch Linux + Niri or Hyprland installation.
 
 ### 1. Install Desktop Dependencies
 
 ```bash
-sudo pacman -S --needed niri wl-clipboard wireplumber playerctl libpulse rust cargo
+sudo pacman -S --needed wl-clipboard wireplumber playerctl libpulse rust cargo
+# Plus your compositor if not already installed: niri or hyprland
 ```
 
-Optional tools (recommended for USB mode and Unicode fallback):
+Optional tools (recommended for USB mode, Unicode fallback, and Hyprland screenshots):
 
 ```bash
-sudo pacman -S --needed android-tools wtype
+sudo pacman -S --needed android-tools wtype grim
 ```
 
 ### 2. Clone and Build `cevd`
@@ -96,9 +99,9 @@ sudo firewall-cmd --reload
 
 *(If you only plan to use USB `adb reverse`, you can skip this step — USB mode tunnels over `127.0.0.1`.)*
 
-### 5. Run Guided Setup Inside Niri
+### 5. Run Guided Setup Inside Niri or Hyprland
 
-Inside your running Niri session, run:
+Inside your running Niri or Hyprland session, run:
 
 ```bash
 cevd setup
@@ -106,7 +109,7 @@ cevd setup
 
 `cevd setup` verifies:
 1. `/dev/uinput` read/write access
-2. `$NIRI_SOCKET` IPC connectivity
+2. Compositor IPC (`$NIRI_SOCKET` or Hyprland `.socket.sock` in Lua/conf mode)
 3. Required desktop tools (`wl-paste`, `wl-copy`, `wpctl`, `playerctl`, `pactl`) and optional tools (`adb`, `wtype`)
 4. `firewalld` port status
 5. Enables and starts `cevd.service` (`systemd --user`, with `--auto-adb` enabled)
@@ -161,8 +164,8 @@ adb install -r dist/CeV-0.2.0.apk
 | 2-finger drag | Smooth vertical & horizontal scroll |
 | 2-finger pinch out / in | Zoom in / out (`Ctrl` + hi-res wheel) |
 | 3-finger tap | Middle click (`MMB`) |
-| 3-finger swipe left / right | Focus column right / left in Niri |
-| `NIRI` pill | Toggle 1-finger Niri swipe mode (L/R columns, U/D workspaces, tap Overview) + quick-nav strip |
+| 3-finger swipe left / right | Focus column/window right / left |
+| `NIRI` / `HYPR` pill | Toggle 1-finger compositor swipe mode (L/R focus, U/D workspaces, tap Overview) + quick-nav strip |
 | `GYRO` pill | Toggle gyro air-mouse (centers cursor on focused monitor + 1-finger vertical scroll) |
 | `1F SCR` button | Lock 1-finger vertical scroll |
 | Sensitivity pill (`1.35x`) | Open inline Pointer / Scroll / Gyro sliders + `ACCEL`, `NAT SCROLL`, `HAPTICS` |
@@ -173,10 +176,10 @@ adb install -r dist/CeV-0.2.0.apk
 - **`LIVE` / `LINE` Bar:** `LIVE` streams keystrokes immediately with a tappable inline cursor; `LINE` lets you compose/swipe a full phrase before sending.
 - **`PULL` / `SYNC`:** Pulls text from the focused desktop GUI text box via `wl-clipboard` (safely blocked on terminal emulators so `Ctrl+C` is never sent to a shell).
 
-### Niri & Media Deck
+### Compositor & Media Deck (`NIRI & MEDIA` / `HYPR & MEDIA`)
 
-- **Top HUD:** Connection status pill (tap to open Link & Tuning sheet), Media strip toggle, AMOLED toggle, Phone orientation lock (`Auto` / `L` / `P`), `OVW` (Niri Overview), `REL` (panic release all held keys/buttons), and live Niri workspace strip.
-- **Niri & Media Tab:** Focus/Move D-pads, column/window sizing, display rotation (`0°` / `90°` / `180°` / `270°` / `Cycle`), screenshots, monitor power, PipeWire volume (`0–150%`) + mute + mic mute, MPRIS playback controls, and custom macros.
+- **Top HUD:** Connection status pill (tap to open Link & Tuning sheet), Media strip toggle, AMOLED toggle, Phone orientation lock (`Auto` / `L` / `P`), `OVW` (Niri Overview, or `ryoku:overview` / `hyprexpo` / `special:scratch` on Hyprland), `REL` (panic release all held keys/buttons), and live workspace strip.
+- **Deck Tab:** Focus/Move D-pads, layout/window sizing (`SPLIT`, `GROUP`, `PIN`, `SCRATCH` on Hyprland; `PRESET W`, `TABBED`, `EXPAND` on Niri), display rotation (`0°` / `90°` / `180°` / `270°` / `Cycle`), screenshots, monitor power (`DPMS`), PipeWire volume (`0–150%`) + mute + mic mute, MPRIS playback controls, and custom macros.
 - **Quick Settings Tile:** Add **CeV Remote** to Android Quick Settings for one-tap launch and connection status.
 
 ---
@@ -185,7 +188,7 @@ adb install -r dist/CeV-0.2.0.apk
 
 ### Desktop Config (`~/.config/cev/config.toml`)
 
-Created automatically on first run. You can customize ports, sensitivity, `natural_scroll`, and custom macros (`niri`, `combo`, `spawn_sh`, `text`):
+Created automatically on first run. You can customize ports, sensitivity, `natural_scroll`, and custom macros (`niri`, `hypr`, `combo`, `spawn_sh`, `text`):
 
 ```toml
 port = 49152
@@ -200,6 +203,12 @@ name = "term"
 label = "Terminal"
 kind = "spawn_sh"
 cmd = "alacritty"
+
+[[macros]]
+name = "scratch"
+label = "Scratchpad"
+kind = "hypr"
+dispatcher = "hl.dsp.workspace.toggle_special(\"scratch\")"
 ```
 
 The persistent 256-bit pre-shared key is stored at `~/.config/cev/key` (`0600`).
@@ -249,7 +258,7 @@ Outputs:
 ## Troubleshooting
 
 - **`/dev/uinput: permission denied` or missing:** Ensure `uinput` is loaded (`sudo modprobe uinput`) and `70-cev-uinput.rules` is installed and triggered (`sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput`).
-- **`Niri IPC: $NIRI_SOCKET not found`:** Run `cevd setup` and `cevd.service` inside your graphical Niri session (`systemctl --user import-environment` / `graphical-session.target`).
+- **`Compositor IPC` not found (`$NIRI_SOCKET` / `$HYPRLAND_INSTANCE_SIGNATURE`):** Run `cevd setup` and `cevd.service` inside your graphical Niri or Hyprland session (`systemctl --user import-environment` / `graphical-session.target`). `cevd` also scans `$XDG_RUNTIME_DIR/niri.*.sock` and `$XDG_RUNTIME_DIR/hypr/*/.socket.sock` automatically.
 - **Phone cannot discover desktop on Wi-Fi:** Open `49152/tcp`, `49152/udp`, and `49153/udp` in `firewalld`, or scan the QR code / connect over USB (`adb reverse`).
 - **UDP blocked on a strict network:** CeV automatically detects unanswered UDP probes after 3 seconds, falls back to `TCP_NODELAY`, and auto-recovers if UDP opens up.
 - **Updating a running `cevd` binary:** Stage atomically (`cp dist/cevd ~/.local/bin/cevd.new && mv ~/.local/bin/cevd.new ~/.local/bin/cevd`) and run `systemctl --user restart cevd.service`.
