@@ -881,4 +881,55 @@ object CeVIcons {
             }
         }
     }
+
+    val ChevronRight: ImageVector by lazy {
+        icon("ChevronRight") {
+            path(fill = fill) {
+                moveTo(10f, 6f)
+                lineTo(8.59f, 7.41f)
+                lineTo(13.17f, 12f)
+                lineToRelative(-4.58f, 4.59f)
+                lineTo(10f, 18f)
+                lineToRelative(6f, -6f)
+                close()
+            }
+        }
+    }
+
+    val Link: ImageVector by lazy {
+        icon("Link") {
+            path(fill = fill) {
+                moveTo(3.9f, 12f)
+                curveToRelative(0f, -1.71f, 1.39f, -3.1f, 3.1f, -3.1f)
+                horizontalLineToRelative(4f)
+                verticalLineTo(7f)
+                horizontalLineTo(7f)
+                curveToRelative(-2.76f, 0f, -5f, 2.24f, -5f, 5f)
+                reflectiveCurveToRelative(2.24f, 5f, 5f, 5f)
+                horizontalLineToRelative(4f)
+                verticalLineToRelative(-1.9f)
+                horizontalLineTo(7f)
+                curveToRelative(-1.71f, 0f, -3.1f, -1.39f, -3.1f, -3.1f)
+                close()
+                moveTo(8f, 13f)
+                horizontalLineToRelative(8f)
+                verticalLineToRelative(-2f)
+                horizontalLineTo(8f)
+                verticalLineToRelative(2f)
+                close()
+                moveTo(17f, 7f)
+                horizontalLineToRelative(-4f)
+                verticalLineToRelative(1.9f)
+                horizontalLineToRelative(4f)
+                curveToRelative(1.71f, 0f, 3.1f, 1.39f, 3.1f, 3.1f)
+                reflectiveCurveToRelative(-1.39f, 3.1f, -3.1f, 3.1f)
+                horizontalLineToRelative(-4f)
+                verticalLineTo(17f)
+                horizontalLineToRelative(4f)
+                curveToRelative(2.76f, 0f, 5f, -2.24f, 5f, -5f)
+                reflectiveCurveToRelative(-2.24f, -5f, -5f, -5f)
+                close()
+            }
+        }
+    }
 }

@@ -1,12 +1,23 @@
 mod compositor;
 mod config;
+mod couch;
+#[allow(dead_code)]
+mod device_store;
+mod existing_session;
+mod x11_desktop;
 mod hypr_ipc;
 mod input_watch;
 mod media;
 mod niri_ipc;
+mod remote_display;
+mod remote_pointer;
+mod resume;
 mod server;
+#[allow(dead_code)]
+mod session_manager;
 mod setup;
 mod uinput_dev;
+mod video_capture;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -81,6 +92,11 @@ enum Cmd {
     UninstallService,
     /// Check /dev/uinput, Niri IPC, daemon status, and network interfaces
     Status,
+    /// Inspect Couch Mode, or restore the saved desktop without the phone
+    Couch {
+        #[arg(value_parser = ["status", "desk"], default_value = "status")]
+        action: String,
+    },
     /// Guided Arch + Niri preflight check, service setup, and pairing QR/PIN
     Setup {
         /// Check prerequisites only without modifying service or opening pairing
@@ -97,6 +113,12 @@ enum Cmd {
         /// Disable automatic `adb reverse` watcher in the service
         #[arg(long)]
         no_auto_adb: bool,
+    },
+    /// List, restrict or revoke paired devices. No grant required after pairing.
+    Devices {
+        #[arg(value_parser = ["list", "grant", "deny", "revoke"])]
+        action: String,
+        id: Option<String>,
     },
     /// Verify /dev/uinput virtual mouse/keyboard creation and Niri IPC
     TestInput,
@@ -132,8 +154,7 @@ pub(crate) fn render_systemd_unit(bin_path: &str, port: u16, auto_adb: bool) -> 
     format!(
         "[Unit]\n\
          Description=CeV Remote Input & Niri Daemon\n\
-         After=graphical-session.target\n\
-         PartOf=graphical-session.target\n\
+         After=network.target\n\
          \n\
          [Service]\n\
          Type=simple\n\
@@ -142,7 +163,7 @@ pub(crate) fn render_systemd_unit(bin_path: &str, port: u16, auto_adb: bool) -> 
          RestartSec=2\n\
          \n\
          [Install]\n\
-         WantedBy=graphical-session.target\n"
+         WantedBy=default.target\n"
     )
 }
 
@@ -303,6 +324,31 @@ fn main() {
                 .args(["--user", "daemon-reload"])
                 .status();
         }
+        Cmd::Couch { action } => {
+            let result = (|| -> Result<(), String> {
+                let mut socket =
+                    UnixStream::connect(control_socket_path()).map_err(|e| e.to_string())?;
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_secs(12)))
+                    .map_err(|e| e.to_string())?;
+                writeln!(socket, "COUCH {action}").map_err(|e| e.to_string())?;
+                let mut line = String::new();
+                BufReader::new(socket)
+                    .read_line(&mut line)
+                    .map_err(|e| e.to_string())?;
+                let reply: serde_json::Value =
+                    serde_json::from_str(&line).map_err(|_| "Running cevd lacks Couch Mode")?;
+                if let Some(e) = reply["error"].as_str() {
+                    return Err(e.into());
+                }
+                println!("{reply}");
+                Ok(())
+            })();
+            if let Err(e) = result {
+                eprintln!("Couch: {e}");
+                std::process::exit(1);
+            }
+        }
         Cmd::Status => {
             let cfg = load_or_create_config().unwrap_or_default();
             let uinput_ok = std::fs::OpenOptions::new()
@@ -370,6 +416,38 @@ fn main() {
             });
             if code != 0 {
                 std::process::exit(code);
+            }
+        }
+        Cmd::Devices { action, id } => {
+            let result = (|| -> Result<(), String> {
+                let path = config_dir().join("devices.json");
+                let _lock = device_store::lock(&path)?;
+                let mut registry = device_store::Registry::load(&path)?;
+                if action == "list" {
+                    for device in &registry.devices {
+                        println!("{} remote_desktop={}", device.id, device.remote_desktop);
+                    }
+                    return Ok(());
+                }
+                let id = id
+                    .as_deref()
+                    .and_then(decode_hex_32)
+                    .ok_or("expected a 64-character device ID")?;
+                match action.as_str() {
+                    "grant" => registry.set(id, true)?,
+                    "deny" => registry.set(id, false)?,
+                    "revoke" => registry.revoke(&id),
+                    _ => return Err("unknown device action".into()),
+                }
+                registry.save(&path)?;
+                println!(
+                    "Device permissions updated. Active display requests re-check this grant."
+                );
+                Ok(())
+            })();
+            if let Err(error) = result {
+                eprintln!("device registry: {error}");
+                std::process::exit(1);
             }
         }
         Cmd::TestInput => {

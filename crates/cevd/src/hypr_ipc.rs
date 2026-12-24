@@ -141,7 +141,6 @@ impl HyprClient {
         }
     }
 
-    #[cfg(test)]
     pub fn with_socket_path(path: PathBuf) -> Self {
         Self {
             lua_mode: AtomicU8::new(MODE_UNKNOWN),
@@ -214,7 +213,7 @@ impl HyprClient {
         false
     }
 
-    fn send_checked(&self, cmd: &str) -> Result<(), String> {
+    pub(crate) fn send_checked(&self, cmd: &str) -> Result<(), String> {
         let resp = self.send_raw(cmd)?;
         let trimmed = resp.trim();
         if trimmed.is_empty() || trimmed == "ok" {
@@ -297,6 +296,16 @@ impl HyprClient {
             })
             .ok_or_else(|| "no active monitor".to_string())?;
 
+        let current = mon.get("transform").and_then(|v| v.as_i64()).unwrap_or(0);
+        self.configure_output(mon, None, next_hypr_transform(current, spec)?)
+    }
+
+    pub(crate) fn configure_output(
+        &self,
+        mon: &Value,
+        target: Option<f64>,
+        next: i64,
+    ) -> Result<(), String> {
         let name = mon
             .get("name")
             .and_then(|v| v.as_str())
@@ -309,10 +318,9 @@ impl HyprClient {
             .unwrap_or(60.0);
         let x = mon.get("x").and_then(|v| v.as_i64()).unwrap_or(0);
         let y = mon.get("y").and_then(|v| v.as_i64()).unwrap_or(0);
-        let scale = mon.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
-        let current = mon.get("transform").and_then(|v| v.as_i64()).unwrap_or(0);
-
-        let next = next_hypr_transform(current, spec)?;
+        let scale = target
+            .or_else(|| mon.get("scale").and_then(|v| v.as_f64()))
+            .unwrap_or(1.0);
         if self.is_lua_mode() {
             let code = format!(
                 "eval hl.monitor({{ output = {}, mode = \"{}x{}@{:.2}\", position = \"{}x{}\", scale = {}, transform = {} }})",
@@ -460,7 +468,10 @@ impl HyprClient {
         if command_exists("grim") {
             return self.spawn_sh("grim - | wl-copy");
         }
-        Err("no screenshot tool found (ryoku-cmd-ryoshot, caelestia, hyprshot, grimblast, or grim)".into())
+        Err(
+            "no screenshot tool found (ryoku-cmd-ryoshot, caelestia, hyprshot, grimblast, or grim)"
+                .into(),
+        )
     }
 
     pub fn query_snapshot(
@@ -583,9 +594,9 @@ pub fn format_lua_action(id: NiriActionId, arg_i32: i32, arg_str: &str) -> Resul
             "dispatch hl.dsp.window.swap({ direction = \"right\" })".into()
         }
         NiriActionId::ToggleColumnTabbedDisplay => "dispatch hl.dsp.group.toggle()".into(),
-        NiriActionId::CenterColumn | NiriActionId::CenterWindow | NiriActionId::CenterVisibleColumns => {
-            "dispatch hl.dsp.window.center()".into()
-        }
+        NiriActionId::CenterColumn
+        | NiriActionId::CenterWindow
+        | NiriActionId::CenterVisibleColumns => "dispatch hl.dsp.window.center()".into(),
 
         NiriActionId::SwitchPresetColumnWidth
         | NiriActionId::SwitchPresetColumnWidthBack
@@ -619,12 +630,8 @@ pub fn format_lua_action(id: NiriActionId, arg_i32: i32, arg_str: &str) -> Resul
             format!("dispatch hl.dsp.window.resize({{ x = 0, y = {dy}, relative = true }})")
         }
 
-        NiriActionId::FocusWorkspaceUp => {
-            "dispatch hl.dsp.focus({ workspace = \"r-1\" })".into()
-        }
-        NiriActionId::FocusWorkspaceDown => {
-            "dispatch hl.dsp.focus({ workspace = \"r+1\" })".into()
-        }
+        NiriActionId::FocusWorkspaceUp => "dispatch hl.dsp.focus({ workspace = \"r-1\" })".into(),
+        NiriActionId::FocusWorkspaceDown => "dispatch hl.dsp.focus({ workspace = \"r+1\" })".into(),
         NiriActionId::FocusWorkspacePrevious => {
             "dispatch hl.dsp.focus({ workspace = \"previous\" })".into()
         }
@@ -634,7 +641,10 @@ pub fn format_lua_action(id: NiriActionId, arg_i32: i32, arg_str: &str) -> Resul
         }
         NiriActionId::FocusWorkspaceName => {
             let target = format!("name:{}", arg_str.trim());
-            format!("dispatch hl.dsp.focus({{ workspace = {} }})", lua_quote(&target))
+            format!(
+                "dispatch hl.dsp.focus({{ workspace = {} }})",
+                lua_quote(&target)
+            )
         }
         NiriActionId::MoveWindowToWorkspaceUp | NiriActionId::MoveColumnToWorkspaceUp => {
             "dispatch hl.dsp.window.move({ workspace = \"r-1\" })".into()
@@ -744,9 +754,9 @@ pub fn format_legacy_action(
         NiriActionId::SwapWindowLeft => "dispatch swapwindow l".into(),
         NiriActionId::SwapWindowRight => "dispatch swapwindow r".into(),
         NiriActionId::ToggleColumnTabbedDisplay => "dispatch togglegroup".into(),
-        NiriActionId::CenterColumn | NiriActionId::CenterWindow | NiriActionId::CenterVisibleColumns => {
-            "dispatch centerwindow".into()
-        }
+        NiriActionId::CenterColumn
+        | NiriActionId::CenterWindow
+        | NiriActionId::CenterVisibleColumns => "dispatch centerwindow".into(),
 
         NiriActionId::SwitchPresetColumnWidth
         | NiriActionId::SwitchPresetColumnWidthBack
@@ -919,7 +929,12 @@ pub fn build_snapshot_from_values(
         .and_then(|v| v.as_str())
         .map(parse_hex_address)
         .filter(|id| *id != 0 && urgent_addrs.contains(id))
-        .and_then(|_| active_win.get("workspace").and_then(|w| w.get("id")).and_then(|v| v.as_i64()));
+        .and_then(|_| {
+            active_win
+                .get("workspace")
+                .and_then(|w| w.get("id"))
+                .and_then(|v| v.as_i64())
+        });
 
     let mut ws_list: Vec<(i64, WorkspaceInfo)> = Vec::new();
     if let Some(arr) = workspaces.as_array() {
@@ -960,15 +975,13 @@ pub fn build_snapshot_from_values(
     ws_list.sort_by(|(id_a, wa), (id_b, wb)| {
         let a_named = *id_a < 0;
         let b_named = *id_b < 0;
-        a_named
-            .cmp(&b_named)
-            .then_with(|| {
-                if a_named {
-                    wa.name.cmp(&wb.name)
-                } else {
-                    id_a.cmp(id_b)
-                }
-            })
+        a_named.cmp(&b_named).then_with(|| {
+            if a_named {
+                wa.name.cmp(&wb.name)
+            } else {
+                id_a.cmp(id_b)
+            }
+        })
     });
     let workspaces_out: Vec<WorkspaceInfo> = ws_list.into_iter().map(|(_, w)| w).collect();
 
@@ -1304,9 +1317,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         let cmds = recorded.lock().unwrap();
-        assert!(cmds.iter().any(|c| c == "dispatch hl.dsp.global(\"ryoku:overview\")"));
-        assert!(cmds.iter().any(|c| c.contains("eval hl.monitor(") && c.contains("transform = 1")));
-        assert!(cmds.iter().any(|c| c == "dispatch hl.dsp.exec_cmd(\"kitty\")"));
+        assert!(
+            cmds.iter()
+                .any(|c| c == "dispatch hl.dsp.global(\"ryoku:overview\")")
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c.contains("eval hl.monitor(") && c.contains("transform = 1"))
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c == "dispatch hl.dsp.exec_cmd(\"kitty\")")
+        );
     }
 
     #[test]
@@ -1365,6 +1387,9 @@ mod tests {
 
         let cmds = recorded.lock().unwrap();
         assert!(cmds.iter().any(|c| c == "dispatch workspace r+1"));
-        assert!(cmds.iter().any(|c| c == "keyword monitor DP-1,1920x1080@60.00,0x0,1,transform,1"));
+        assert!(
+            cmds.iter()
+                .any(|c| c == "keyword monitor DP-1,1920x1080@60.00,0x0,1,transform,1")
+        );
     }
 }

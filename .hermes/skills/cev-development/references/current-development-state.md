@@ -1,5 +1,28 @@
 # Current Development State
 
+## Completed & Verified on Host (2026-11-29)
+
+- **Android Shell, Top HUD, Navigation & `ConnectSheet` UI/UX Refinement:**
+  - **`MainActivity.kt`, `Theme.kt`, `CeVIcons.kt`:**
+    - Enabled `enableEdgeToEdge` with transparent dark system bars, `isNavigationBarContrastEnforced = false`, and dynamic `window.decorView` background synced to `settings.amoledMode` for true `#000000` AMOLED system bars.
+    - Replaced single-line `StatusPill` with a `46dp` 2-line pill (host name in `Roboto` SemiBold + status/transport/RTT in `Monospace` + `ChevronRight`), standardized the 4 right-side HUD pills (`Media`, `AMOLED`, `Rotate`, `OVW`) to `46dp` height (`OVW` neutral when closed), and moved `REL` into `StickyModBar`.
+    - Upgraded `WorkspaceStrip` to `34dp` auto-scrolling `LazyRow` chips (fixing the dark border ring on the active amber chip) + pinned `230dp` focused-window chip on the right.
+    - Replaced 4-sided `bottomBar` border with a top `HorizontalDivider`, switched tab labels to `Roboto` SemiBold (`Trackpad`, `Keyboard`, `Hypr & Media`/`Niri & Media`), and replaced `bottomBar` `imePadding()` with `maxOf(bottomBar, ime)` content padding so the soft keyboard slides over the tab bar.
+    - Overlaid `ConnectSheet` with `AnimatedVisibility` (preserving underlying tab state) and gated `isForeground = isForeground && !showConnectSheet`.
+    - Populated full M3 `darkColorScheme` container/surface tokens (`secondaryContainer`, `surfaceContainer*`, `outlineVariant`), added shared `cevSliderColors()`/`cevSwitchColors()`/`cevTextFieldColors()`, added `ChevronRight` & `Link` icons, and standardized `10dp` horizontal shell gutters across all tabs.
+  - **`StickyModBar.kt`:** Added conditional `REL` pill beside the IME toggle when `mods.anyActive()` + `REL` in the quick-key strip, right-edge scroll fade gradient, and `SystemImeBridgeBar` `statusNote` visibility when `liveText.text` is non-empty.
+  - **`ConnectSheet.kt` & `OnboardingScreen.kt`:** Added `BackHandler`, split `ConnectSheet` into `Hosts & Link` and `Tuning & Device` segmented tabs, added `40dp` `DISCONNECT` pill, `CircularProgressIndicator` LAN scan state, active host badge + `SnackbarHost` undo on host delete, `KeyboardType.Number` on PIN dialogs, and removed raw markdown backticks.
+- **Android Hardware Trackpad Instrument (`TrackpadScreen.kt`):**
+  - Moved `HYPR`/`NIRI`, `GYRO`, `1F SCR`, and `1.35x` tuning toggle into an attached `36dp` Top Mode Bezel outside `TrackpadTouchView` bounds, plus a live `CENTER` pill (`NativeCore.centerCursor()`) when `GYRO` is active.
+  - Centered `TrackpadHzBadge`, `DRAG` badge, and `TrackpadGestureLabel` via `PlatformTextStyle(includeFontPadding = false)` + `LineHeightStyle(Center, Trim.Both)`.
+  - Rebalanced click deck: Portrait `BACK` (`0.7f`) · `LMB` (`1.45f`) · `MMB` (`0.85f`) · `RMB` (`1.45f`) · `FWD` (`0.7f`) at `50dp` height; Landscape `LMB`/`RMB`, full-width `MMB`, `BACK`/`FWD`.
+  - `TrackpadTouchView`: 10-pointer multi-finger reticles with `150ms` fade-out + 2F span line & pinch midpoint ring; dynamic right-edge `28dp` magnetic scroll rail (`ACTION_DOWN` on rail -> `EDGE SCROLL` with magnetic ticks, glowing thumb, and `CLOCK_TICK` detents; sweeps starting outside rail continue moving cursor across the rail); single-pass precomputed `30dp` dot grid (`gridX`/`gridY`) with 3-wave idle ocean swells (`33ms` foreground-only loop, `0` redraws when backgrounded/idle/covered) and `112dp` / `11.5dp` inward magnetic pull toward all active/fading fingers.
+- **Verification (2026-11-29):**
+  - `/home/fev/GitRepos/CeV/scripts/build-all.sh`: clean release build (`dist/CeV-0.2.0.apk` `2.6M` R8-minified, `dist/cevd` `2.0M`, `libcev_core.so` `730K`), `compileReleaseKotlin` and `lintVitalRelease` passed with zero warnings.
+  - `aapt dump badging /home/fev/GitRepos/CeV/dist/CeV-0.2.0.apk`: verified `com.fev.cev` `versionCode='2'` `versionName='0.2.0'`.
+  - Live `adb exec-out screencap` + `vision_analyze` on `2412DPC0AI` verified the Shell/HUD/Bezel/Click-Deck layout and caught the `87Hz` vertical offset + static-dot ghosting fixed in the latest build.
+  - Hyprland compositor support confirmed working properly on hardware by user.
+
 ## Completed & Verified on Host (2026-11-28)
 
 - **First-Run Onboarding, `cevd setup` Doctor, AUR Packaging & Offline QR Pairing:**
@@ -61,12 +84,13 @@
 
 ## Pending User-Side Actions & Live Hardware Verification
 
-1. **Install updated `CeV-0.2.0.apk` on phone** (built locally with Hyprland UI; GitHub Release `v0.2.0` still holds the pre-Hyprland APK until a new release is cut): `adb install -r /home/fev/GitRepos/CeV/dist/CeV-0.2.0.apk`.
+1. **Install updated `CeV-0.2.0.apk` on phone** (built locally with Shell/HUD/`ConnectSheet` + Hardware Trackpad Instrument UI/UX; GitHub Release `v0.2.0` still holds the pre-Hyprland APK until a new release is cut): `adb install -r /home/fev/GitRepos/CeV/dist/CeV-0.2.0.apk`.
 2. **Live hardware verification:**
+   - Confirm centered `Hz` / `DRAG` badge alignment, idle ocean-wave dot grid, inward magnetic finger pull, multi-finger reticles, and dynamic right-edge magnetic scroll rail on `TrackpadScreen`.
    - Confirm `QrScannerSheet` releases CameraX cleanly (`0` `camera:bg` drain in `adb shell dumpsys batterystats com.fev.cev`).
    - Confirm symmetric left/right-hand 2-finger pinch-to-zoom and 2F scroll disambiguation on `TrackpadScreen`.
    - Confirm `cevd setup`, camera QR scan, and 4-step onboarding flow end-to-end.
-   - Confirm live Hyprland `0.57.0` session (both Ryoku and Caelestia/clean Arch: `HYPR & MEDIA` deck, `HYPR` 1F swipe mode, `ryoku:overview` / `caelestia:showall` / `special:scratch`, `eval hl.monitor(...)` rotation, `GYRO` multi-monitor centering, named workspaces, and terminal `PULL` guard).
+   - Decide next Android UI/UX pass (`KeyboardScreen` and/or `NiriDeckScreen`).
 
 ## Known External / OS Limitations
 

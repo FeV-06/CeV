@@ -16,7 +16,9 @@ use cev_proto::wire::{DISCOVERY_MAGIC, Frame};
 use cev_proto::{MAX_PACKET_SIZE, PROTO_VERSION};
 use serde::Serialize;
 
-use crate::compositor::{CompositorClient, detect_wayland_display, find_in_path, spawn_compositor_watcher};
+use crate::compositor::{
+    CompositorClient, detect_wayland_display, find_in_path, spawn_compositor_watcher,
+};
 use crate::config::{CeVConfig, MacroAction, MacroDef, control_socket_path};
 use crate::input_watch::{spawn_physical_input_watcher, spawn_wayland_im_watcher};
 use crate::media::{execute_media_control, spawn_media_watcher};
@@ -30,9 +32,9 @@ pub const PAIR_CONFIRM: u8 = 0x03;
 pub const PAIR_GRANT: u8 = 0x04;
 pub const PAIR_ERR: u8 = 0xFF;
 
-#[derive(Debug, Clone)]
 pub struct PairingWindow {
     pub pin: String,
+    qr_key: [u8; 32],
     pub expires_at: Instant,
     pub attempts_left: u8,
 }
@@ -42,6 +44,10 @@ pub struct TcpClientEntry {
     pub sid: u32,
     pub active: bool,
     pub tx: mpsc::Sender<Vec<u8>>,
+    pub cipher: Option<Arc<SessionCipher>>,
+
+    pub resume_epoch: u64,
+    pub device_id: Option<[u8; 32]>,
 }
 
 pub struct SharedState {
@@ -61,6 +67,12 @@ pub struct SharedState {
     pub next_client_id: AtomicU64,
     pub pairing: Mutex<Option<PairingWindow>>,
     pub hostname: String,
+    pub device_registry_path: std::path::PathBuf,
+    pub pairing_enrollment: Mutex<()>,
+    pub tcp_send_order: Mutex<()>,
+    pub remote_display: Mutex<crate::remote_display::RemoteDisplay>,
+    pub couch: crate::couch::Controller,
+    pub lens: crate::couch::lens::Lens,
 }
 
 impl SharedState {
@@ -71,12 +83,43 @@ impl SharedState {
         let mut g = self.pairing.lock().unwrap();
         *g = Some(PairingWindow {
             pin: pin.clone(),
+            qr_key: random_bytes::<32>().map_err(|e| format!("QR randomness: {e:?}"))?,
             expires_at: Instant::now() + Duration::from_secs(ttl_secs),
             attempts_left: 5,
         });
         Ok(pin)
     }
 
+    fn qr_key(&self) -> Result<[u8; 32], String> {
+        self.pairing
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|w| w.expires_at > Instant::now() && w.attempts_left > 0)
+            .map(|w| w.qr_key)
+            .ok_or_else(|| "Pairing window closed".into())
+    }
+    fn enroll_qr(&self, id: [u8; 32]) -> Result<(), String> {
+        let _guard = self
+            .pairing_enrollment
+            .try_lock()
+            .map_err(|_| "Pairing in progress")?;
+        let mut window = self.pairing.lock().unwrap();
+        let w = window
+            .as_ref()
+            .filter(|w| {
+                w.expires_at > Instant::now()
+                    && w.attempts_left > 0
+                    && cev_proto::crypto::device_key_id(&w.qr_key) == id
+            })
+            .ok_or("Pairing window closed")?;
+        let _lock = crate::device_store::lock(&self.device_registry_path)?;
+        let mut registry = crate::device_store::Registry::load(&self.device_registry_path)?;
+        registry.enroll_credential(w.qr_key)?;
+        registry.save(&self.device_registry_path)?;
+        *window = None;
+        Ok(())
+    }
     pub fn is_pairing_active(&self) -> bool {
         let mut g = self.pairing.lock().unwrap();
         if let Some(w) = g.as_ref() {
@@ -128,6 +171,180 @@ impl SharedState {
         self.broadcast_text_sync(&json);
     }
 
+    fn handle_display_request(&self, sid: u32, tx: Option<&mpsc::Sender<Vec<u8>>>, request: &str) {
+        let Some(tx) = tx else {
+            return;
+        };
+        // Authenticated enrollment is the trust boundary, not an IP address.
+        let device = self.tcp_clients.lock().ok().and_then(|c| {
+            c.iter()
+                .find(|c| {
+                    c.sid == sid
+                        && sid != 0
+                        && c.cipher.is_some()
+                        && c.resume_epoch == crate::resume::epoch().load(Ordering::SeqCst)
+                        && (c.active || request == "cev.display.pause")
+                })
+                .and_then(|c| c.device_id)
+        });
+        let permitted = device
+            .and_then(|id| {
+                crate::device_store::Registry::load(&self.device_registry_path)
+                    .ok()
+                    .map(|r| r.authorize(&id))
+            })
+            .unwrap_or(false);
+        if let Some(op) = request.strip_prefix("cev.display.lens:") {
+            let result = if permitted {
+                self.lens.request(sid, op, |v| {
+                    self.send_text_sync_to(sid, Some(tx), &v.to_string())
+                })
+            } else {
+                Err(
+                    "Lens requires an active, paired device. For old shared QR codes, pair once with a new QR or PIN.".to_string(),
+                )
+            };
+            if let Err(error) = result {
+                self.lens.clear(sid);
+                let token = op.split(':').next().and_then(|n| n.parse::<u64>().ok());
+                let reply = serde_json::json!({"kind":"lens","error":error,"token":token});
+                self.send_text_sync_to(sid, Some(tx), &reply.to_string());
+            }
+            return;
+        }
+        let result = if !permitted {
+            Err(
+                "remote desktop permission denied; check pairing or use a fresh QR or PIN"
+                    .to_owned(),
+            )
+        } else {
+            (|| -> Result<Vec<u8>, String> {
+                let mut display = self
+                    .remote_display
+                    .lock()
+                    .map_err(|_| "display state poisoned")?;
+                if let Some(owner) = display.owner() {
+                    let still_allowed =
+                        crate::device_store::Registry::load(&self.device_registry_path)?
+                            .authorize(&owner);
+                    if !still_allowed {
+                        display.end()?;
+                    }
+                }
+                let device_id = device;
+                if request != "cev.display.pause"
+                    && request != "cev.display.existing"
+                    && request != "cev.display.video-existing"
+                    && request != "cev.display.start"
+                {
+                    display.authorize_owner(device_id.ok_or("missing device identity")?, false)?;
+                }
+                if request == "cev.display.start" {
+                    display.authorize_owner(device_id.ok_or("missing device identity")?, true)?;
+                }
+                if request == "cev.display.existing" || request == "cev.display.video-existing" {
+                    display.claim_existing(device_id.ok_or("missing device identity")?)?;
+                }
+                if request == "cev.display.pause"
+                    && display.owner().is_some_and(|owner| device_id != Some(owner))
+                {
+                    return Err("remote desktop belongs to another device".into());
+                }
+                if let Some(value) = request.strip_prefix("cev.display.drag:") {
+                    display.drag(value)?;
+                    return Ok(Vec::new());
+                }
+                if let Some(value) = request.strip_prefix("cev.display.scroll:") {
+                    display.scroll(value)?;
+                    return Ok(Vec::new());
+                }
+                if let Some(value) = request.strip_prefix("cev.display.click:") {
+                    display.click(value)?;
+                    return Ok(Vec::new());
+                }
+                if let Some(value) = request.strip_prefix("cev.display.move:") {
+                    display.move_pointer(value)?;
+                    return Ok(Vec::new());
+                }
+                if let Some(value) = request.strip_prefix("cev.display.input:") {
+                    display.input(value)?;
+                    return Ok(Vec::new());
+                }
+                if let Some(value) = request.strip_prefix("cev.display.hold:") {
+                    display.hold(value)?;
+                    return Ok(Vec::new());
+                }
+                if let Some(value) = request.strip_prefix("cev.display.key:") {
+                    display.key_combo(value)?;
+                    return Ok(Vec::new());
+                }
+                if let Some(value) = request.strip_prefix("cev.display.action:") {
+                    display.action(value)?;
+                    return Ok(Vec::new());
+                }
+                match request {
+                    "cev.display.right-click" => {
+                        display.right_click()?;
+                        Ok(Vec::new())
+                    }
+                    "cev.display.left-click" => {
+                        display.left_click()?;
+                        Ok(Vec::new())
+                    }
+                    "cev.display.start" => {
+                        display.start()?;
+                        display.authorize_owner(device.ok_or("missing device identity")?, true)?;
+                        Ok(Vec::new())
+                    }
+                    "cev.display.end" => {
+                        display.end()?;
+                        Ok(Vec::new())
+                    }
+                    "cev.display.pause" => {
+                        display.stop_video();
+                        display.release_existing();
+                        Ok(Vec::new())
+                    }
+                    "cev.display.video" => display.video_frame(false),
+                    "cev.display.video-existing" => display.video_frame(true),
+                    "cev.display.frame" => display.capture(false),
+                    "cev.display.existing" => display.capture(true),
+                    _ => Err("unknown display command".into()),
+                }
+            })()
+        };
+        match result {
+            Ok(bytes) => {
+                if bytes.is_empty() {
+                    self.send_text_sync_to(sid, Some(tx), "{\"kind\":\"display\",\"ok\":true}");
+                } else {
+                    let hex = encode_hex(&bytes);
+                    let chunks: Vec<_> = hex.as_bytes().chunks(32000).collect();
+                    let count = chunks.len();
+                    for (index, chunk) in chunks.iter().enumerate() {
+                        let data = std::str::from_utf8(chunk).unwrap();
+                        let json=serde_json::json!({"kind":"display_frame","index":index,"count":count,"hex":data}).to_string();
+                        self.send_text_sync_to(sid, Some(tx), &json);
+                    }
+                }
+            }
+            Err(error) => {
+                let json =
+                    serde_json::json!({"kind":"display","ok":false,"error":error}).to_string();
+                self.send_text_sync_to(sid, Some(tx), &json);
+            }
+        }
+    }
+
+    fn session_cipher(&self, sid: u32) -> Option<Arc<SessionCipher>> {
+        self.tcp_clients
+            .lock()
+            .ok()?
+            .iter()
+            .find(|c| c.sid == sid)
+            .and_then(|c| c.cipher.clone())
+    }
+
     fn send_frame_to(
         &self,
         session_id: u32,
@@ -140,7 +357,10 @@ impl SharedState {
             return;
         };
         let mut sealed = vec![0u8; plen + 32];
-        if let Ok(slen) = self.cipher.seal_into_session(
+        let _order = self.tcp_send_order.lock().unwrap();
+        let device_cipher = self.session_cipher(session_id);
+        let cipher = device_cipher.as_deref().unwrap_or(&self.cipher);
+        if let Ok(slen) = cipher.seal_into_session(
             Direction::ServerToClient,
             session_id,
             FLAG_DATA,
@@ -168,7 +388,12 @@ impl SharedState {
     fn send_cached_snapshots_to(&self, session_id: u32, tx: &mpsc::Sender<Vec<u8>>) {
         let snap = self.latest_niri_json.lock().unwrap().clone();
         if !snap.is_empty() {
-            self.send_frame_to(session_id, tx, &Frame::StateSync { json: &snap }, 3 + snap.len());
+            self.send_frame_to(
+                session_id,
+                tx,
+                &Frame::StateSync { json: &snap },
+                3 + snap.len(),
+            );
         }
         let msnap = self.latest_media_json.lock().unwrap().clone();
         if !msnap.is_empty() {
@@ -203,6 +428,7 @@ impl SharedState {
     }
 
     fn broadcast_frame(&self, frame: &Frame<'_>, cap: usize) {
+        let _order = self.tcp_send_order.lock().unwrap();
         let mut plain = vec![0u8; cap];
         let Ok(plen) = frame.encode(&mut plain) else {
             return;
@@ -210,11 +436,28 @@ impl SharedState {
 
         let mut clients = self.tcp_clients.lock().unwrap();
         clients.retain(|c| {
+            if c.resume_epoch != crate::resume::epoch().load(Ordering::SeqCst) {
+                return false;
+            }
+            if let Some(id) = c.device_id {
+                if !crate::device_store::Registry::load(&self.device_registry_path)
+                    .ok()
+                    .map(|r| {
+                        r.devices
+                            .iter()
+                            .any(|d| cev_proto::crypto::decode_hex_32(&d.id) == Some(id))
+                    })
+                    .unwrap_or(false)
+                {
+                    return false;
+                }
+            }
             if c.sid == 0 || !c.active {
                 return true;
             }
             let mut sealed = vec![0u8; plen + 32];
-            let Ok(slen) = self.cipher.seal_into_session(
+            let cipher = c.cipher.as_deref().unwrap_or(&self.cipher);
+            let Ok(slen) = cipher.seal_into_session(
                 Direction::ServerToClient,
                 c.sid,
                 FLAG_DATA,
@@ -316,6 +559,24 @@ impl SharedState {
                 }
             }
             Frame::MacroTrigger { name } => {
+                if let Some(op) = name.strip_prefix("cev.couch.") {
+                    let allowed = self.tcp_clients.lock().unwrap().iter().any(|c| {
+                        c.sid == session_id
+                            && (c.active || op == "status" || op == "zoom:0")
+                            && c.cipher.is_some()
+                    });
+                    if let Some(tx) = reply_tx
+                        && allowed
+                    {
+                        let reply = self.couch.reply(session_id, op);
+                        self.send_text_sync_to(session_id, Some(tx), &reply.to_string());
+                    }
+                    return;
+                }
+                if name.starts_with("cev.display.") {
+                    self.handle_display_request(session_id, reply_tx, name);
+                    return;
+                }
                 if let Some(m) = self.macros.get(name) {
                     match &m.action {
                         MacroAction::Niri { action, arg } => {
@@ -336,7 +597,8 @@ impl SharedState {
                             }
                         }
                         MacroAction::Hypr { dispatcher, arg } => {
-                            if let Err(e) = self.compositor.dispatch_hypr(dispatcher, arg.as_deref())
+                            if let Err(e) =
+                                self.compositor.dispatch_hypr(dispatcher, arg.as_deref())
                             {
                                 eprintln!("[cevd] macro {name} hypr failed: {e}");
                             }
@@ -352,7 +614,10 @@ impl SharedState {
                 let mut plain = [0u8; 16];
                 if let Ok(plen) = (Frame::Pong { client_ts_us, caps }).encode(&mut plain) {
                     let mut sealed = [0u8; 64];
-                    if let Ok(slen) = self.cipher.seal_into_session(
+                    let _order = self.tcp_send_order.lock().unwrap();
+                    let device_cipher = self.session_cipher(session_id);
+                    let cipher = device_cipher.as_deref().unwrap_or(&self.cipher);
+                    if let Ok(slen) = cipher.seal_into_session(
                         Direction::ServerToClient,
                         session_id,
                         FLAG_DATA,
@@ -383,7 +648,10 @@ impl SharedState {
                     .encode(&mut plain)
                     {
                         let mut sealed = vec![0u8; plen + 32];
-                        if let Ok(slen) = self.cipher.seal_into_session(
+                        let _order = self.tcp_send_order.lock().unwrap();
+                        let device_cipher = self.session_cipher(session_id);
+                        let cipher = device_cipher.as_deref().unwrap_or(&self.cipher);
+                        if let Ok(slen) = cipher.seal_into_session(
                             Direction::ServerToClient,
                             session_id,
                             FLAG_DATA,
@@ -398,6 +666,10 @@ impl SharedState {
                 }
             }
             Frame::ClientState { active } => {
+                if !active && reply_tx.is_some() {
+                    self.couch.release(session_id);
+                    self.lens.clear(session_id);
+                }
                 let became_active = self.set_client_active(session_id, active);
                 if became_active {
                     let (lock, cvar) = &*self.media_wake;
@@ -511,10 +783,7 @@ impl SharedState {
         if let Some(ref d) = wayland_disp {
             clear_cmd.env("WAYLAND_DISPLAY", d);
         }
-        let clear_ok = clear_cmd
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let clear_ok = clear_cmd.status().map(|s| s.success()).unwrap_or(false);
 
         if !clear_ok {
             let json = serde_json::json!({
@@ -774,11 +1043,17 @@ pub fn run_server(
         next_client_id: AtomicU64::new(1),
         pairing: Mutex::new(None),
         hostname: read_hostname(),
+        pairing_enrollment: Mutex::new(()),
+        tcp_send_order: Mutex::new(()),
+        remote_display: Mutex::new(crate::remote_display::RemoteDisplay::new()),
+        couch: Default::default(),
+        lens: Default::default(),
+        device_registry_path: crate::config::config_dir().join("devices.json"),
     });
 
     if open_pair {
         let pin = state.open_pairing_window(300)?;
-        print_pairing_banner(&state.hostname, cfg.port, &psk, Some(&pin));
+        print_pairing_banner(&state.hostname, cfg.port, &state.qr_key()?, Some(&pin));
     } else {
         eprintln!(
             "[cevd] listening on 0.0.0.0:{} (UDP+TCP), discovery={}, wm={}, auto_adb={}",
@@ -907,17 +1182,53 @@ fn spawn_udp_loop(state: Arc<SharedState>) -> Result<(), String> {
                 let Ok((_, sid, _)) = SessionCipher::peek_header(&buf[..n]) else {
                     continue;
                 };
+                if let Some(id) = state
+                    .tcp_clients
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.iter().find(|c| c.sid == sid).and_then(|c| c.device_id))
+                {
+                    let allowed = crate::device_store::Registry::load(&state.device_registry_path)
+                        .ok()
+                        .map(|r| {
+                            r.devices
+                                .iter()
+                                .any(|d| cev_proto::crypto::decode_hex_32(&d.id) == Some(id))
+                        })
+                        .unwrap_or(false);
+                    if !allowed {
+                        continue;
+                    }
+                }
+                let valid_epoch = state
+                    .tcp_clients
+                    .lock()
+                    .ok()
+                    .map(|clients| {
+                        clients.iter().any(|c| {
+                            c.sid == sid
+                                && c.resume_epoch == crate::resume::epoch().load(Ordering::SeqCst)
+                        })
+                    })
+                    .unwrap_or(false);
+                if !valid_epoch {
+                    continue;
+                }
+                let device_cipher = state.session_cipher(sid);
                 let decoded = {
                     let mut sessions = state.udp_sessions.lock().unwrap();
                     let Some(replay) = sessions.get_mut(&sid) else {
                         continue;
                     };
-                    match state.cipher.open_in_place_any_session(
-                        Direction::ClientToServer,
-                        &mut buf[..n],
-                        replay,
-                        false,
-                    ) {
+                    match device_cipher
+                        .as_deref()
+                        .unwrap_or(&state.cipher)
+                        .open_in_place_any_session(
+                            Direction::ClientToServer,
+                            &mut buf[..n],
+                            replay,
+                            false,
+                        ) {
                         Ok((_flags, _sid, pt)) => Some(pt.len()),
                         Err(CryptoError::ReplayOrStale) | Err(_) => None,
                     }
@@ -1005,14 +1316,17 @@ fn handle_ctl_conn(state: &SharedState, mut stream: UnixStream) {
     }
     let cmd = line.trim();
     if cmd == "PAIR" {
-        match state.open_pairing_window(180) {
-            Ok(pin) => {
+        match state
+            .open_pairing_window(180)
+            .and_then(|pin| state.qr_key().map(|key| (key, pin)))
+        {
+            Ok((key, pin)) => {
                 let resp = serde_json::json!({
                     "ok": true,
                     "pin": pin,
                     "port": state.cfg.port,
                     "hostname": state.hostname,
-                    "psk_hex": encode_hex(&state.psk),
+                    "psk_hex": encode_hex(&key),
                 });
                 let _ = writeln!(stream, "{resp}");
             }
@@ -1020,6 +1334,9 @@ fn handle_ctl_conn(state: &SharedState, mut stream: UnixStream) {
                 let _ = writeln!(stream, "{{\"ok\":false,\"error\":{:?}}}", e);
             }
         }
+    } else if matches!(cmd, "COUCH desk" | "COUCH status") {
+        let reply = state.couch.reply(0, &cmd[6..]);
+        let _ = writeln!(stream, "{reply}");
     } else if cmd == "STATUS" {
         let clients = state.tcp_clients.lock().unwrap().len();
         let resp = serde_json::json!({
@@ -1110,6 +1427,7 @@ fn enable_tcp_keepalive(stream: &TcpStream) {
 
 fn handle_tcp_client(state: Arc<SharedState>, mut stream: TcpStream) {
     let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     enable_tcp_keepalive(&stream);
     let peer = stream.peer_addr().ok();
 
@@ -1124,7 +1442,76 @@ fn handle_tcp_client(state: Arc<SharedState>, mut stream: TcpStream) {
         return;
     }
 
-    // Authenticated session
+    // Resolve a unique device credential by authenticated decryption of Hello.
+    if state
+        .tcp_clients
+        .lock()
+        .map(|c| c.len() >= 16)
+        .unwrap_or(true)
+    {
+        return;
+    }
+    let mut selected_cipher = None;
+    let mut selected_device = None;
+    let mut qr_pending = false;
+    let mut fresh_session = false;
+    if first.first() == Some(&0xCF) {
+        if first.len() != 49 {
+            return;
+        }
+        let mut id = [0u8; 32];
+        id.copy_from_slice(&first[1..33]);
+        let mut cn = [0u8; 16];
+        cn.copy_from_slice(&first[33..49]);
+        let registry = match crate::device_store::Registry::load(&state.device_registry_path) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let key = registry
+            .devices
+            .iter()
+            .find(|d| cev_proto::crypto::decode_hex_32(&d.id) == Some(id))
+            .and_then(|d| d.credential.as_deref())
+            .and_then(cev_proto::crypto::decode_hex_32)
+            .or_else(|| {
+                let key = state
+                    .qr_key()
+                    .ok()
+                    .filter(|k| cev_proto::crypto::device_key_id(k) == id)?;
+                qr_pending = true;
+                Some(key)
+            })
+            .or_else(|| {
+                if cev_proto::crypto::device_key_id(&state.psk) == id {
+                    Some(state.psk)
+                } else {
+                    None
+                }
+            });
+        let Some(key) = key else { return };
+        let Ok(sn) = random_bytes::<16>() else { return };
+        let mut challenge = vec![0xCF];
+        challenge.extend_from_slice(&sn);
+        if write_tcp_frame(&mut stream, &challenge).is_err() {
+            return;
+        }
+        let session_key = derive_pairing_key(&key, &cn, &sn, "cev-session-v2");
+        selected_cipher = Some(Arc::new(SessionCipher::new(&session_key, 2)));
+        if key != state.psk {
+            selected_device = Some(id);
+        }
+        if !matches!(read_tcp_frame(&mut stream, &mut first), Ok(true)) {
+            return;
+        }
+        fresh_session = true;
+    }
+    // Legacy shared-key input clients do not gain remote-desktop authority.
+    // Unique credentials must use the fresh-key negotiation above.
+    // New clients must use fresh connection keys. Shared-key legacy input is retained.
+    if !fresh_session {
+        selected_cipher = None;
+        selected_device = None;
+    }
     let client_id = state.next_client_id.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     {
@@ -1134,6 +1521,9 @@ fn handle_tcp_client(state: Arc<SharedState>, mut stream: TcpStream) {
             sid: 0,
             active: true,
             tx: tx.clone(),
+            cipher: selected_cipher.clone(),
+            device_id: selected_device,
+            resume_epoch: crate::resume::epoch().load(Ordering::SeqCst),
         });
         state.has_active_clients.store(true, Ordering::Relaxed);
     }
@@ -1164,27 +1554,70 @@ fn handle_tcp_client(state: Arc<SharedState>, mut stream: TcpStream) {
     let mut replay = ReplayWindow::new();
     let mut buf = first;
     let mut registered_sid: Option<u32> = None;
+    let connection_epoch = crate::resume::epoch().load(Ordering::SeqCst);
     loop {
-        match state.cipher.open_in_place_any_session(
+        if crate::resume::epoch().load(Ordering::SeqCst) != connection_epoch {
+            break;
+        }
+        if let Some(id) = selected_device
+            && !qr_pending
+        {
+            let enrolled = crate::device_store::Registry::load(&state.device_registry_path)
+                .ok()
+                .map(|r| {
+                    r.devices
+                        .iter()
+                        .any(|d| cev_proto::crypto::decode_hex_32(&d.id) == Some(id))
+                })
+                .unwrap_or(false);
+            if !enrolled {
+                break;
+            }
+        }
+        let cipher = selected_cipher.as_deref().unwrap_or(&state.cipher);
+        match cipher.open_in_place_any_session(
             Direction::ClientToServer,
             &mut buf,
             &mut replay,
             true,
         ) {
             Ok((_flags, sid, pt)) => {
+                if registered_sid.is_some_and(|registered| registered != sid) {
+                    break;
+                }
+                if registered_sid.is_none()
+                    && !matches!(
+                        Frame::decode(pt),
+                        Ok(Frame::Hello {
+                            proto_ver: PROTO_VERSION,
+                            ..
+                        })
+                    )
+                {
+                    break;
+                }
                 if registered_sid.is_none() {
+                    // Do not enroll a QR merely because its public fingerprint was presented.
+                    if qr_pending {
+                        if selected_device.is_none_or(|id| state.enroll_qr(id).is_err()) {
+                            break;
+                        }
+                        qr_pending = false;
+                    }
+                    let mut clients = state.tcp_clients.lock().unwrap();
+                    if sid == 0 || clients.iter().any(|c| c.sid == sid && c.id != client_id) {
+                        break;
+                    }
+                    let Some(client) = clients.iter_mut().find(|c| c.id == client_id) else {
+                        break;
+                    };
+                    client.sid = sid;
+                    drop(clients);
+                    let _ = stream.set_read_timeout(None);
                     registered_sid = Some(sid);
                     {
                         let mut sessions = state.udp_sessions.lock().unwrap();
                         sessions.insert(sid, ReplayWindow::new());
-                    }
-                    {
-                        let mut clients = state.tcp_clients.lock().unwrap();
-                        for c in clients.iter_mut() {
-                            if c.id == client_id {
-                                c.sid = sid;
-                            }
-                        }
                     }
                 }
                 if let Ok(frame) = Frame::decode(pt) {
@@ -1202,7 +1635,12 @@ fn handle_tcp_client(state: Arc<SharedState>, mut stream: TcpStream) {
         }
     }
 
+    if let Ok(mut display) = state.remote_display.lock() {
+        display.stop_video();
+    }
     if let Some(sid) = registered_sid {
+        state.couch.release(sid);
+        state.lens.clear(sid);
         let mut sessions = state.udp_sessions.lock().unwrap();
         sessions.remove(&sid);
     }
@@ -1232,6 +1670,10 @@ fn send_pair_err(stream: &mut TcpStream, msg: &str) {
 }
 
 fn handle_pairing_session(state: &SharedState, stream: &mut TcpStream, init_pkt: &[u8]) {
+    let Ok(_enrollment_guard) = state.pairing_enrollment.try_lock() else {
+        send_pair_err(stream, "Pairing already in progress");
+        return;
+    };
     if init_pkt.len() != 50 || init_pkt[1] != PAIR_INIT {
         send_pair_err(stream, "Malformed PairInit");
         return;
@@ -1299,7 +1741,22 @@ fn handle_pairing_session(state: &SharedState, stream: &mut TcpStream, init_pkt:
         return;
     }
 
-    let Ok(grant) = seal_psk_grant(&auth_key, &state.psk) else {
+    let Ok(device_key) = random_bytes::<32>() else {
+        send_pair_err(stream, "Device credential RNG failed");
+        return;
+    };
+    let path = &state.device_registry_path;
+    let enrollment = (|| -> Result<(), String> {
+        let _lock = crate::device_store::lock(path)?;
+        let mut registry = crate::device_store::Registry::load(&path)?;
+        registry.enroll_credential(device_key)?;
+        registry.save(&path)
+    })();
+    if enrollment.is_err() {
+        send_pair_err(stream, "Device credential persistence failed");
+        return;
+    }
+    let Ok(grant) = seal_psk_grant(&auth_key, &device_key) else {
         send_pair_err(stream, "Seal failed");
         return;
     };
@@ -1410,7 +1867,7 @@ pub fn print_pairing_banner(hostname: &str, port: u16, psk: &[u8; 32], pin: Opti
     let ips = detect_lan_ips();
     let uri = build_pairing_uri(hostname, port, psk, &ips);
 
-    println!("=== CeV Pairing ===");
+    println!("=== CeV Pairing: trusted devices can control and view your desktop ===");
     println!("Host: {hostname}  Port: {port}");
     if !ips.is_empty() {
         println!("IPs:  {}", ips.join(", "));
@@ -1456,6 +1913,17 @@ mod tests {
             next_client_id: AtomicU64::new(1),
             pairing: Mutex::new(None),
             hostname: "test-host".into(),
+            pairing_enrollment: Mutex::new(()),
+            tcp_send_order: Mutex::new(()),
+            remote_display: Mutex::new(crate::remote_display::RemoteDisplay::new()),
+            couch: Default::default(),
+            lens: Default::default(),
+            device_registry_path: std::env::temp_dir()
+                .join(format!(
+                    "cev-pairing-{}",
+                    encode_hex(&random_bytes::<16>().unwrap())
+                ))
+                .join("devices.json"),
         });
 
         let pin = state.open_pairing_window(60).unwrap();
@@ -1478,11 +1946,13 @@ mod tests {
             for _ in 0..4 {
                 if let Ok((n, peer)) = udp_srv.recv_from(&mut buf) {
                     if let Ok((_, sid, _)) = SessionCipher::peek_header(&buf[..n]) {
+                        let device_cipher = st_udp.session_cipher(sid);
                         let decoded = {
                             let mut sessions = st_udp.udp_sessions.lock().unwrap();
                             sessions.get_mut(&sid).and_then(|replay| {
-                                st_udp
-                                    .cipher
+                                device_cipher
+                                    .as_deref()
+                                    .unwrap_or(&st_udp.cipher)
                                     .open_in_place_any_session(
                                         Direction::ClientToServer,
                                         &mut buf[..n],
@@ -1548,12 +2018,26 @@ mod tests {
         let mut enc_psk = [0u8; 48];
         enc_psk.copy_from_slice(&grant[2..50]);
         let recovered_psk = open_psk_grant(&auth_key, &enc_psk).unwrap();
-        assert_eq!(recovered_psk, psk);
+        assert_ne!(recovered_psk, psk);
+        let registry = crate::device_store::Registry::load(&state.device_registry_path).unwrap();
+        assert_eq!(registry.devices.len(), 1);
+        assert!(registry.authorize(&cev_proto::crypto::device_key_id(&recovered_psk)));
 
-        // 2. Session 1: Authenticated TCP Hello -> Welcome + UDP Ping -> Pong
-        let cli_cipher = SessionCipher::new(&recovered_psk, 0x1000_0002);
-        let mut cli_replay = ReplayWindow::new();
+        // 2. Session 1: Fresh-key authenticated TCP Hello -> Welcome + UDP Ping -> Pong
         let mut sess_sock = TcpStream::connect(tcp_addr).unwrap();
+        let cn = random_bytes::<16>().unwrap();
+        let mut negotiation = vec![0xCF];
+        negotiation.extend_from_slice(&cev_proto::crypto::device_key_id(&recovered_psk));
+        negotiation.extend_from_slice(&cn);
+        write_tcp_frame(&mut sess_sock, &negotiation).unwrap();
+        let mut challenge = Vec::new();
+        assert!(read_tcp_frame(&mut sess_sock, &mut challenge).unwrap());
+        assert_eq!(challenge.len(), 17);
+        let mut sn = [0u8; 16];
+        sn.copy_from_slice(&challenge[1..]);
+        let session_key = derive_pairing_key(&recovered_psk, &cn, &sn, "cev-session-v2");
+        let cli_cipher = SessionCipher::new(&session_key, 0x1000_0002);
+        let mut cli_replay = ReplayWindow::new();
         let mut plain = [0u8; 64];
         let plen = (Frame::Hello {
             proto_ver: PROTO_VERSION,
@@ -1587,6 +2071,46 @@ mod tests {
             other => panic!("unexpected frame: {other:?}"),
         }
 
+        // Exercise scoped replies without ever capturing a physical desktop in tests.
+        sess_sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        for (name, kind) in [
+            ("cev.couch.status", "couch"),
+            ("cev.display.lens:77:tap:0:0", "lens"),
+        ] {
+            let n = (Frame::MacroTrigger { name }).encode(&mut plain).unwrap();
+            let len = cli_cipher
+                .seal_into(
+                    Direction::ClientToServer,
+                    FLAG_DATA,
+                    &plain[..n],
+                    &mut sealed,
+                )
+                .unwrap();
+            write_tcp_frame(&mut sess_sock, &sealed[..len]).unwrap();
+            let mut packet = Vec::new();
+            assert!(read_tcp_frame(&mut sess_sock, &mut packet).unwrap());
+            let (_, pt) = cli_cipher
+                .open_in_place(
+                    Direction::ServerToClient,
+                    &mut packet,
+                    &mut cli_replay,
+                    true,
+                )
+                .unwrap();
+            let Frame::TextSync { json } = Frame::decode(pt).unwrap() else {
+                panic!("missing couch reply")
+            };
+            let body: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(body["kind"], kind);
+            if kind == "lens" {
+                assert!(body["error"].is_string() && body.get("hex").is_none());
+            } else {
+                assert_eq!(body["op"], "status");
+                println!("Couch status: {body}");
+            }
+        }
         let udp_cli = UdpSocket::bind("127.0.0.1:0").unwrap();
         udp_cli
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -1629,9 +2153,20 @@ mod tests {
         drop(sess_sock);
 
         // 3. Session 2 (reconnect with tx_seq reset to 1!): UDP must work immediately!
-        let cli_cipher2 = SessionCipher::new(&recovered_psk, 0x2000_0004);
-        let mut cli_replay2 = ReplayWindow::new();
         let mut sess_sock2 = TcpStream::connect(tcp_addr).unwrap();
+        let cn2 = random_bytes::<16>().unwrap();
+        let mut request2 = vec![0xCF];
+        request2.extend_from_slice(&cev_proto::crypto::device_key_id(&recovered_psk));
+        request2.extend_from_slice(&cn2);
+        write_tcp_frame(&mut sess_sock2, &request2).unwrap();
+        let mut response2 = Vec::new();
+        assert!(read_tcp_frame(&mut sess_sock2, &mut response2).unwrap());
+        let mut sn2 = [0u8; 16];
+        sn2.copy_from_slice(&response2[1..]);
+        let key2 = derive_pairing_key(&recovered_psk, &cn2, &sn2, "cev-session-v2");
+        assert_ne!(key2, session_key);
+        let cli_cipher2 = SessionCipher::new(&key2, 0x2000_0004);
+        let mut cli_replay2 = ReplayWindow::new();
         let plen = (Frame::Hello {
             proto_ver: PROTO_VERSION,
             client_name: "test-phone-2",
@@ -1688,6 +2223,272 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "creates isolated remote display over authenticated loopback"]
+    fn paired_display_roundtrip_without_grant_or_tailnet() {
+        let psk = [19; 32];
+        let registry_path = std::env::temp_dir()
+            .join(format!(
+                "cev-live-{}",
+                encode_hex(&random_bytes::<16>().unwrap())
+            ))
+            .join("devices.json");
+        let state = Arc::new(SharedState {
+            cfg: CeVConfig::default(),
+            psk,
+            cipher: SessionCipher::new(&psk, 2),
+            uinput: Mutex::new(VirtualInput::new(1.0, 1.0, false).unwrap()),
+            compositor: CompositorClient::new(),
+            macros: HashMap::new(),
+            latest_niri_json: Arc::new(Mutex::new(String::new())),
+            latest_media_json: Arc::new(Mutex::new(String::new())),
+            media_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            cached_center: Arc::new(AtomicU64::new(0)),
+            has_active_clients: Arc::new(AtomicBool::new(false)),
+            tcp_clients: Mutex::new(Vec::new()),
+            udp_sessions: Mutex::new(HashMap::new()),
+            next_client_id: AtomicU64::new(1),
+            pairing: Mutex::new(None),
+            hostname: "live-test".into(),
+            pairing_enrollment: Mutex::new(()),
+            tcp_send_order: Mutex::new(()),
+            remote_display: Mutex::new(crate::remote_display::RemoteDisplay::new()),
+            couch: Default::default(),
+            lens: Default::default(),
+            device_registry_path: registry_path.clone(),
+        });
+        state.open_pairing_window(60).unwrap();
+        let device_key = state.qr_key().unwrap();
+        assert_ne!(device_key, psk);
+        let device_id = cev_proto::crypto::device_key_id(&device_key);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = state.clone();
+        let handler = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            handle_tcp_client(st, s);
+        });
+        let mut socket = TcpStream::connect(addr).unwrap();
+        socket.set_nodelay(true).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let cn = random_bytes::<16>().unwrap();
+        let mut hello = vec![0xCF];
+        hello.extend_from_slice(&device_id);
+        hello.extend_from_slice(&cn);
+        write_tcp_frame(&mut socket, &hello).unwrap();
+        let mut challenge = Vec::new();
+        assert!(read_tcp_frame(&mut socket, &mut challenge).unwrap());
+        let mut sn = [0u8; 16];
+        sn.copy_from_slice(&challenge[1..]);
+        let key = derive_pairing_key(&device_key, &cn, &sn, "cev-session-v2");
+        assert!(!registry_path.exists());
+        let cipher = SessionCipher::new(&key, 1002);
+        let mut replay = ReplayWindow::new();
+        let mut send = |frame: Frame<'_>| {
+            let mut plain = vec![0u8; 4096];
+            let len = frame.encode(&mut plain).unwrap();
+            let mut encrypted = vec![0u8; len + 32];
+            let size = cipher
+                .seal_into(
+                    Direction::ClientToServer,
+                    FLAG_DATA,
+                    &plain[..len],
+                    &mut encrypted,
+                )
+                .unwrap();
+            write_tcp_frame(&mut socket, &encrypted[..size]).unwrap();
+        };
+        send(Frame::Hello {
+            proto_ver: PROTO_VERSION,
+            client_name: "paired-loopback-test",
+        });
+        drop(send);
+        let mut packet = Vec::new();
+        read_tcp_frame(&mut socket, &mut packet).unwrap();
+        cipher
+            .open_in_place(Direction::ServerToClient, &mut packet, &mut replay, true)
+            .unwrap();
+        assert!(
+            crate::device_store::Registry::load(&registry_path)
+                .unwrap()
+                .authorize(&device_id)
+        );
+        assert!(!state.is_pairing_active());
+        let mut times = Vec::new();
+        for seq in 0..500 {
+            let start = Instant::now();
+            let mut plain = [0u8; 64];
+            let mut sealed = [0u8; 128];
+            let n = Frame::Ping { client_ts_us: seq }
+                .encode(&mut plain)
+                .unwrap();
+            let len = cipher
+                .seal_into(
+                    Direction::ClientToServer,
+                    FLAG_DATA,
+                    &plain[..n],
+                    &mut sealed,
+                )
+                .unwrap();
+            write_tcp_frame(&mut socket, &sealed[..len]).unwrap();
+            assert!(read_tcp_frame(&mut socket, &mut packet).unwrap());
+            let (_, pt) = cipher
+                .open_in_place(Direction::ServerToClient, &mut packet, &mut replay, true)
+                .unwrap();
+            assert!(
+                matches!(Frame::decode(pt),Ok(Frame::Pong{client_ts_us,..}) if client_ts_us==seq)
+            );
+            times.push(start.elapsed().as_micros());
+        }
+        times.sort_unstable();
+        println!(
+            "500 authenticated TCP loopback pings: median {} us, p95 {} us, p99 {} us, max {} us",
+            times[249], times[474], times[494], times[499]
+        );
+        for command in [
+            "cev.display.start",
+            "cev.display.frame",
+            "cev.display.video",
+            "cev.display.pause",
+            "cev.display.end",
+        ] {
+            let mut plain = [0u8; 256];
+            let len = (Frame::MacroTrigger { name: command })
+                .encode(&mut plain)
+                .unwrap();
+            let mut encrypted = [0u8; 512];
+            let n = cipher
+                .seal_into(
+                    Direction::ClientToServer,
+                    FLAG_DATA,
+                    &plain[..len],
+                    &mut encrypted,
+                )
+                .unwrap();
+            write_tcp_frame(&mut socket, &encrypted[..n]).unwrap();
+            let mut chunks = String::new();
+            loop {
+                assert!(read_tcp_frame(&mut socket, &mut packet).unwrap());
+                let (_, pt) = cipher
+                    .open_in_place(Direction::ServerToClient, &mut packet, &mut replay, true)
+                    .unwrap();
+                if let Frame::TextSync { json } = Frame::decode(pt).unwrap() {
+                    let v: serde_json::Value = serde_json::from_str(json).unwrap();
+                    assert!(v.get("error").is_none(), "{json}");
+                    if v["kind"] == "display_frame" {
+                        chunks.push_str(v["hex"].as_str().unwrap());
+                        if v["index"].as_u64().unwrap() + 1 == v["count"].as_u64().unwrap() {
+                            assert!(chunks.starts_with(if command == "cev.display.video" {
+                                "ffd8"
+                            } else {
+                                "89504e470d0a1a0a"
+                            }));
+                            break;
+                        }
+                    } else if v["kind"] == "display" {
+                        assert_eq!(v["ok"], true);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut registry = crate::device_store::Registry::load(&registry_path).unwrap();
+        registry.revoke(&device_id);
+        registry.save(&registry_path).unwrap();
+        let mut plain = [0u8; 128];
+        let mut sealed = [0u8; 256];
+        let n = Frame::MacroTrigger {
+            name: "cev.display.start",
+        }
+        .encode(&mut plain)
+        .unwrap();
+        let len = cipher
+            .seal_into(
+                Direction::ClientToServer,
+                FLAG_DATA,
+                &plain[..n],
+                &mut sealed,
+            )
+            .unwrap();
+        write_tcp_frame(&mut socket, &sealed[..len]).unwrap();
+        assert!(!read_tcp_frame(&mut socket, &mut packet).unwrap());
+        drop(socket);
+        handler.join().unwrap();
+        drop(state);
+        std::fs::remove_dir_all(registry_path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn unpaired_display_request_is_denied() {
+        let psk = [9; 32];
+        let state = SharedState {
+            cfg: CeVConfig::default(),
+            psk,
+            cipher: SessionCipher::new(&psk, 2),
+            uinput: Mutex::new(VirtualInput::new(1.0, 1.0, false).unwrap()),
+            compositor: CompositorClient::new(),
+            macros: HashMap::new(),
+            latest_niri_json: Arc::new(Mutex::new(String::new())),
+            latest_media_json: Arc::new(Mutex::new(String::new())),
+            media_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            cached_center: Arc::new(AtomicU64::new(0)),
+            has_active_clients: Arc::new(AtomicBool::new(false)),
+            tcp_clients: Mutex::new(Vec::new()),
+            udp_sessions: Mutex::new(HashMap::new()),
+            next_client_id: AtomicU64::new(1),
+            pairing: Mutex::new(None),
+            hostname: "test".into(),
+            pairing_enrollment: Mutex::new(()),
+            tcp_send_order: Mutex::new(()),
+            remote_display: Mutex::new(crate::remote_display::RemoteDisplay::new()),
+            couch: Default::default(),
+            lens: Default::default(),
+            device_registry_path: std::env::temp_dir()
+                .join(format!(
+                    "cev-deny-{}",
+                    encode_hex(&random_bytes::<16>().unwrap())
+                ))
+                .join("devices.json"),
+        };
+        let (tx, rx) = mpsc::channel();
+        state.handle_display_request(42, Some(&tx), "cev.display.start");
+        let mut packet = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut replay = ReplayWindow::new();
+        let (_, pt) = SessionCipher::new(&psk, 42)
+            .open_in_place(Direction::ServerToClient, &mut packet, &mut replay, true)
+            .unwrap();
+        match Frame::decode(pt).unwrap() {
+            Frame::TextSync { json } => assert!(json.contains("permission denied")),
+            _ => panic!("missing error"),
+        }
+    }
+
+    #[test]
+    fn fresh_session_keys_change_with_both_nonces_and_reject_replay() {
+        let key = [7; 32];
+        let a = derive_pairing_key(&key, &[1; 16], &[2; 16], "cev-session-v2");
+        let b = derive_pairing_key(&key, &[1; 16], &[3; 16], "cev-session-v2");
+        assert_ne!(a, b);
+        let sender = SessionCipher::new(&a, 14);
+        let receiver = SessionCipher::new(&b, 14);
+        let mut packet = [0u8; 128];
+        let n = sender
+            .seal_into(Direction::ClientToServer, FLAG_DATA, b"test", &mut packet)
+            .unwrap();
+        assert!(
+            receiver
+                .open_in_place(
+                    Direction::ClientToServer,
+                    &mut packet[..n],
+                    &mut ReplayWindow::new(),
+                    true
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
     fn terminal_app_id_guard_and_move_cursor() {
         assert!(is_terminal_app_id("foot"));
         assert!(is_terminal_app_id("Kitty"));
@@ -1721,6 +2522,17 @@ mod tests {
             next_client_id: AtomicU64::new(1),
             pairing: Mutex::new(None),
             hostname: "test-host".into(),
+            pairing_enrollment: Mutex::new(()),
+            tcp_send_order: Mutex::new(()),
+            remote_display: Mutex::new(crate::remote_display::RemoteDisplay::new()),
+            couch: Default::default(),
+            lens: Default::default(),
+            device_registry_path: std::env::temp_dir()
+                .join(format!(
+                    "cev-pairing-{}",
+                    encode_hex(&random_bytes::<16>().unwrap())
+                ))
+                .join("devices.json"),
         });
 
         let sid = 0x1000_0002u32;
@@ -1730,6 +2542,10 @@ mod tests {
             sid,
             active: true,
             tx: tx.clone(),
+            cipher: None,
+            device_id: None,
+
+            resume_epoch: crate::resume::epoch().load(Ordering::SeqCst),
         });
 
         // Active client receives broadcasts

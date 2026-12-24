@@ -8,6 +8,17 @@ CeV pairs a zero-allocation Rust binary protocol (`0xC2` ChaCha20-Poly1305 AEAD 
 
 ## Features
 
+### Couch Mode (local builds)
+
+Update both the APK and `cevd`. On **Trackpad**, tap the percentage to cycle presets above your original scale, then **COUCH** to apply. **DESK** restores the saved output and cursor; it does not assume a 100% baseline. Couch reduces pointer and gyro gain without editing your tuning. The profile survives idle disconnect and can be restored from the desktop with `cevd couch desk` while the matching daemon is running. `cevd couch status` reports capabilities. Return to Desk before logging out, especially on XFCE where cursor preferences persist.
+
+- **HOLD ZOOM** magnifies around the pointer. Release to exit, double-tap to lock, tap again to unlock. Pinch on the trackpad while zoomed; normal pinch still uses application zoom. Temporary zoom ends on tab exit, background or disconnect. XFWM uses its configured wheel modifier over an application window; release other modifiers first. Panning follows the compositor, not a custom edge algorithm.
+- **LENS** is off by default. Tap the multiplier for 1–4×, freeze to read, resume to tap a live target. On Niri, **HOLD LENS** temporarily opens the phone preview; drag the image to pan. On XFCE and Hyprland it follows the pointer. Lens and desktop zoom are mutually exclusive. No frame requests during freeze, idle disconnect or background.
+- **Pairing grants desktop access** over LAN, USB, or Tailscale. Only pair trusted devices. Existing v1 credential-backed pairings become enabled, including formerly false flags (v1 did not distinguish default false from explicit denial). Old shared-key QR/URI imports remain input-only; pair once with a new PIN or QR. Use a separate pairing window for each phone and keep the QR private. `cevd devices deny ID` restricts a phone to input; `cevd devices revoke ID` removes it. Use the updated CLI for registry v2. The grant command is optional and can undo a deny.
+- **XFCE/X11**: requires the logged-in desktop environment in the user service, `xorg-xrandr`, `xfconf`, XFWM compositing and desktop zoom. Output scaling requires one unrotated display and a uniform XRandR transform. Uses a 48px minimum cursor and Bibata Modern Ice if installed. **Niri**: monitor scaling and manually pannable phone Lens via `grim` on one output at 0,0; no native desktop magnifier or cursor query on 26.04. **Hyprland**: native output and zoom commands, `grim` for Lens on a single unrotated output. Features depend on compositor support.
+
+### Other controls
+
 - **240Hz+ Unbuffered Trackpad:** Sub-pixel Q12.4 pointer motion, 1-finger tap (`LMB`), double-tap-and-hold drag, 2-finger tap (`RMB`), 2-finger smooth scroll (`REL_WHEEL_HI_RES`), 2-finger pinch-to-zoom, 3-finger left/right focus swipes, and an inline sensitivity drawer.
 - **Gyro Air-Mouse:** Centers the cursor on the focused monitor whenever `GYRO` activates, tracks device orientation at 125Hz, and turns 1-finger trackpad drags into vertical scroll while active.
 - **Full Keyboard + Live IME Bridge:** Tactile QWERTY + F1–F12 / Media row, sticky `SUPER` / `CTRL` / `ALT` / `SHIFT` modifiers (tap to latch, double-tap to lock `*`), and an Android IME bar (`LIVE` / `LINE`) with a tappable cursor and `PULL` / `SYNC` for GUI text fields.

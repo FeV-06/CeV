@@ -1,4 +1,5 @@
 pub mod crypto;
+pub mod device_policy;
 pub mod keycode;
 pub mod niri;
 pub mod wire;

@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -65,6 +66,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -80,6 +83,8 @@ import com.fev.cev.ui.theme.CeVColors
 import com.fev.cev.ui.theme.CeVIcons
 import com.fev.cev.ui.theme.CeVPalette
 import com.fev.cev.ui.theme.ObsidianPalette
+import com.fev.cev.ui.theme.cevSwitchColors
+import com.fev.cev.ui.theme.cevTextFieldColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -536,6 +541,12 @@ fun OnboardingScreen(
                         value = pairPin,
                         onValueChange = { if (it.length <= 6) pairPin = it.filter(Char::isDigit) },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Number,
+                            imeAction = ImeAction.Done,
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = cevTextFieldColors(),
                         placeholder = { Text("6-digit PIN", fontFamily = FontFamily.Monospace) },
                     )
                 }
@@ -1296,8 +1307,10 @@ private fun StepPairAndConnect(
                 OutlinedTextField(
                     value = manualUri,
                     onValueChange = onManualUriChange,
-                    placeholder = { Text("cev://192.168.1.x:49152?k=...", fontSize = 11.sp) },
+                    placeholder = { Text("cev://192.168.1.x:49152?k=...", fontFamily = FontFamily.Monospace, fontSize = 11.sp) },
                     singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = cevTextFieldColors(),
                     modifier = Modifier.weight(1f),
                 )
                 Button(
@@ -1466,6 +1479,7 @@ private fun StepDeviceReadiness(
         Switch(
             checked = settings.hapticsEnabled,
             onCheckedChange = { onUpdateSettings(settings.copy(hapticsEnabled = it)) },
+            colors = cevSwitchColors(),
         )
     }
 }

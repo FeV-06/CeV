@@ -1,7 +1,6 @@
 [Unit]
 Description=CeV Remote Input & Niri Daemon
-After=graphical-session.target
-PartOf=graphical-session.target
+After=network.target
 
 [Service]
 Type=simple
@@ -10,4 +9,4 @@ Restart=on-failure
 RestartSec=2
 
 [Install]
-WantedBy=graphical-session.target
+WantedBy=default.target

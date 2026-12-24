@@ -1,6 +1,12 @@
 package com.fev.cev.ui.theme
 
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.SliderColors
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.SwitchColors
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.TextFieldColors
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -9,7 +15,6 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
@@ -99,20 +104,64 @@ object CeVColors {
 }
 
 private val CeVTypography = Typography(
+    titleLarge = TextStyle(
+        fontWeight = FontWeight.Bold,
+        fontSize = 18.sp,
+        letterSpacing = (-0.2).sp,
+    ),
     titleMedium = TextStyle(
         fontWeight = FontWeight.SemiBold,
         fontSize = 15.sp,
-        letterSpacing = 0.2.sp,
+        letterSpacing = 0.1.sp,
     ),
-    labelMedium = TextStyle(
-        fontFamily = FontFamily.Monospace,
-        fontWeight = FontWeight.Medium,
-        fontSize = 11.sp,
+    bodyMedium = TextStyle(
+        fontWeight = FontWeight.Normal,
+        fontSize = 13.sp,
     ),
     bodySmall = TextStyle(
-        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.Normal,
         fontSize = 12.sp,
     ),
+    labelLarge = TextStyle(
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 12.sp,
+    ),
+    labelMedium = TextStyle(
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 11.sp,
+    ),
+)
+
+@Composable
+fun cevSliderColors(activeTrack: Color = CeVColors.Amber): SliderColors = SliderDefaults.colors(
+    thumbColor = CeVColors.Amber,
+    activeTrackColor = activeTrack,
+    inactiveTrackColor = CeVColors.Border,
+    activeTickColor = CeVColors.BgApp,
+    inactiveTickColor = CeVColors.TextMuted,
+)
+
+@Composable
+fun cevSwitchColors(): SwitchColors = SwitchDefaults.colors(
+    checkedThumbColor = CeVColors.BgApp,
+    checkedTrackColor = CeVColors.Amber,
+    checkedBorderColor = CeVColors.Amber,
+    uncheckedThumbColor = CeVColors.TextSecondary,
+    uncheckedTrackColor = CeVColors.SurfaceElevated,
+    uncheckedBorderColor = CeVColors.Border,
+)
+
+@Composable
+fun cevTextFieldColors(): TextFieldColors = OutlinedTextFieldDefaults.colors(
+    focusedTextColor = CeVColors.TextPrimary,
+    unfocusedTextColor = CeVColors.TextPrimary,
+    cursorColor = CeVColors.Amber,
+    focusedBorderColor = CeVColors.Amber,
+    unfocusedBorderColor = CeVColors.Border,
+    focusedContainerColor = CeVColors.SurfaceRecessed,
+    unfocusedContainerColor = CeVColors.SurfaceRecessed,
+    focusedPlaceholderColor = CeVColors.TextMuted,
+    unfocusedPlaceholderColor = CeVColors.TextMuted,
 )
 
 @Composable
@@ -128,14 +177,25 @@ fun CeVTheme(
         onPrimaryContainer = pal.amberGlow,
         secondary = pal.amberDark,
         onSecondary = pal.bgApp,
+        secondaryContainer = pal.amberSubtle,
+        onSecondaryContainer = pal.amberGlow,
+        tertiary = pal.online,
+        onTertiary = pal.bgApp,
         background = pal.bgApp,
         onBackground = pal.textPrimary,
         surface = pal.surfaceCard,
         onSurface = pal.textPrimary,
         surfaceVariant = pal.surfaceElevated,
         onSurfaceVariant = pal.textSecondary,
+        surfaceContainerLowest = pal.bgApp,
+        surfaceContainerLow = pal.surfaceRecessed,
+        surfaceContainer = pal.surfaceCard,
+        surfaceContainerHigh = pal.surfaceElevated,
+        surfaceContainerHighest = pal.surfaceElevated,
         outline = pal.border,
+        outlineVariant = pal.borderSubtle,
         error = pal.offline,
+        onError = pal.bgApp,
     )
     CompositionLocalProvider(LocalCeVPalette provides pal) {
         MaterialTheme(

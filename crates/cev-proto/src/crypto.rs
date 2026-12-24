@@ -6,6 +6,15 @@ use chacha20poly1305::{
 };
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
+
+/// Domain-separated identity for a unique, high-entropy device credential.
+/// This is not suitable for deriving identities from the legacy shared key.
+pub fn device_key_id(key: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"cev-device-identity-v1\0");
+    h.update(key);
+    h.finalize().into()
+}
 pub use x25519_dalek::PublicKey as X25519PublicKey;
 use x25519_dalek::{EphemeralSecret, PublicKey};
 

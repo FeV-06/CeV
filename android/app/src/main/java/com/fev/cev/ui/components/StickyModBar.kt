@@ -1,6 +1,7 @@
 package com.fev.cev.ui.components
 
 import android.view.HapticFeedbackConstants
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,6 +27,8 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -56,6 +59,95 @@ import com.fev.cev.ui.theme.CeVColors
 import com.fev.cev.ui.theme.CeVIcons
 import kotlinx.coroutines.delay
 
+/** Abstracts key/text injection so the same sticky-mod and IME bar can drive local HID or the remote desktop. */
+interface KeyBridge {
+    fun keyPress(evdevCode: Int, modsMask: Int)
+    fun sendText(text: String)
+    fun sendAndroidKey(androidKeyCode: Int, state: Int): Boolean
+    fun pullText()
+    fun moveTextCursor(delta: Int)
+    fun releaseAll()
+}
+
+object LocalKeyBridge : KeyBridge {
+    override fun keyPress(evdevCode: Int, modsMask: Int) {
+        if (modsMask != 0) {
+            NativeCore.sendCombo(modsMask, evdevCode, 0)
+        } else {
+            NativeCore.sendKey(evdevCode, 1)
+            NativeCore.sendKey(evdevCode, 0)
+        }
+    }
+    override fun sendText(text: String) = NativeCore.sendText(text)
+    override fun sendAndroidKey(androidKeyCode: Int, state: Int): Boolean =
+        NativeCore.sendAndroidKey(androidKeyCode, state)
+    override fun pullText() = NativeCore.pullText()
+    override fun moveTextCursor(delta: Int) = NativeCore.moveTextCursor(delta)
+    override fun releaseAll() = NativeCore.nativeReleaseAll()
+}
+
+private val evdevKeyTokens: Map<Int, String> = mapOf(
+    EvdevKeys.ESC to "Escape", EvdevKeys.TAB to "Tab", EvdevKeys.ENTER to "Return",
+    EvdevKeys.BACKSPACE to "BackSpace", EvdevKeys.SPACE to "space",
+    EvdevKeys.LEFT to "Left", EvdevKeys.RIGHT to "Right", EvdevKeys.UP to "Up", EvdevKeys.DOWN to "Down",
+    EvdevKeys.HOME to "Home", EvdevKeys.END to "End", EvdevKeys.DELETE to "Delete",
+    EvdevKeys.PAGEUP to "Prior", EvdevKeys.PAGEDOWN to "Next",
+    EvdevKeys.MINUS to "minus", EvdevKeys.EQUAL to "equal",
+    EvdevKeys.LEFTBRACE to "bracketleft", EvdevKeys.RIGHTBRACE to "bracketright",
+    EvdevKeys.SEMICOLON to "semicolon", EvdevKeys.APOSTROPHE to "apostrophe",
+    EvdevKeys.GRAVE to "grave", EvdevKeys.COMMA to "comma", EvdevKeys.DOT to "period",
+    EvdevKeys.SLASH to "slash", EvdevKeys.BACKSLASH to "backslash",
+    EvdevKeys.K0 to "0", EvdevKeys.K1 to "1", EvdevKeys.K2 to "2", EvdevKeys.K3 to "3",
+    EvdevKeys.K4 to "4", EvdevKeys.K5 to "5", EvdevKeys.K6 to "6", EvdevKeys.K7 to "7",
+    EvdevKeys.K8 to "8", EvdevKeys.K9 to "9",
+    EvdevKeys.A to "a", EvdevKeys.B to "b", EvdevKeys.C to "c", EvdevKeys.D to "d",
+    EvdevKeys.E to "e", EvdevKeys.F to "f", EvdevKeys.G to "g", EvdevKeys.H to "h",
+    EvdevKeys.I to "i", EvdevKeys.J to "j", EvdevKeys.K to "k", EvdevKeys.L to "l",
+    EvdevKeys.M to "m", EvdevKeys.N to "n", EvdevKeys.O to "o", EvdevKeys.P to "p",
+    EvdevKeys.Q to "q", EvdevKeys.R to "r", EvdevKeys.S to "s", EvdevKeys.T to "t",
+    EvdevKeys.U to "u", EvdevKeys.V to "v", EvdevKeys.W to "w", EvdevKeys.X to "x",
+    EvdevKeys.Y to "y", EvdevKeys.Z to "z",
+)
+
+/** Routes sticky-mod keys and live text to `cev.display.key` / `cev.display.input` (echo-only, no cursor sync). */
+object DisplayKeyBridge : KeyBridge {
+    override fun keyPress(evdevCode: Int, modsMask: Int) {
+        val token = evdevKeyTokens[evdevCode] ?: return
+        NativeCore.sendMacro("cev.display.key:$modsMask:$token")
+    }
+    override fun sendText(text: String) {
+        val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
+        val lines = normalized.split("\n")
+        lines.forEachIndexed { index, line ->
+            var start = 0
+            while (start < line.length) {
+                val end = minOf(start + 40, line.length)
+                NativeCore.sendMacro("cev.display.input:" + line.substring(start, end))
+                start = end
+            }
+            if (index < lines.size - 1) NativeCore.sendMacro("cev.display.input:key:Return")
+        }
+    }
+    override fun sendAndroidKey(androidKeyCode: Int, state: Int): Boolean {
+        val token = when (androidKeyCode) {
+            android.view.KeyEvent.KEYCODE_DEL -> "BackSpace"
+            android.view.KeyEvent.KEYCODE_ENTER -> "Return"
+            android.view.KeyEvent.KEYCODE_TAB -> "Tab"
+            android.view.KeyEvent.KEYCODE_ESCAPE -> "Escape"
+            android.view.KeyEvent.KEYCODE_DPAD_UP -> "Up"
+            android.view.KeyEvent.KEYCODE_DPAD_DOWN -> "Down"
+            android.view.KeyEvent.KEYCODE_DPAD_LEFT -> "Left"
+            android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> "Right"
+            else -> null
+        } ?: return false
+        if (state != 0) NativeCore.sendMacro("cev.display.key:0:$token")
+        return true
+    }
+    override fun pullText() {}
+    override fun moveTextCursor(delta: Int) {}
+    override fun releaseAll() {}
+}
+
 fun cycleModLatch(cur: ModLatch): ModLatch = when (cur) {
     ModLatch.OFF -> ModLatch.LATCHED
     ModLatch.LATCHED -> ModLatch.LOCKED
@@ -67,15 +159,11 @@ fun sendKeyWithMods(
     mods: StickyMods,
     onModsChange: (StickyMods) -> Unit,
     extraMods: Int = 0,
+    bridge: KeyBridge = LocalKeyBridge,
 ) {
     val mask = mods.toBitmask() or extraMods
-    if (mask != 0) {
-        NativeCore.sendCombo(mask, evdevCode, 0)
-        onModsChange(mods.consumeLatched())
-    } else {
-        NativeCore.sendKey(evdevCode, 1)
-        NativeCore.sendKey(evdevCode, 0)
-    }
+    bridge.keyPress(evdevCode, mask)
+    if (mask != 0) onModsChange(mods.consumeLatched())
 }
 
 @Composable
@@ -87,6 +175,7 @@ fun StickyModBar(
     haptics: Boolean,
     liveText: LiveTextState = LiveTextState(),
     onLiveTextChange: ((LiveTextState) -> Unit)? = null,
+    bridge: KeyBridge = LocalKeyBridge,
     modifier: Modifier = Modifier,
 ) {
     val view = LocalView.current
@@ -94,23 +183,27 @@ fun StickyModBar(
         if (haptics) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
     }
 
+    val scrollState = rememberScrollState()
+    val bgApp = CeVColors.BgApp
+
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 2.dp),
+            .padding(horizontal = 10.dp, vertical = 2.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         // Dedicated IME drawer toggle pinned cleanly on the left
         Box(
             modifier = Modifier
-                .height(36.dp)
-                .clip(RoundedCornerShape(8.dp))
+                .height(38.dp)
+                .widthIn(min = 42.dp)
+                .clip(RoundedCornerShape(9.dp))
                 .background(if (imeVisible) CeVColors.Amber else CeVColors.SurfaceElevated)
                 .border(
                     1.dp,
                     if (imeVisible) CeVColors.AmberGlow else CeVColors.Border,
-                    RoundedCornerShape(8.dp),
+                    RoundedCornerShape(9.dp),
                 )
                 .clickable {
                     NativeCore.notifyUserActivity()
@@ -128,6 +221,32 @@ fun StickyModBar(
             )
         }
 
+        AnimatedVisibility(visible = mods.anyActive()) {
+            Box(
+                modifier = Modifier
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(CeVColors.AmberSubtle)
+                    .border(1.dp, CeVColors.Amber, RoundedCornerShape(9.dp))
+                    .clickable {
+                        NativeCore.notifyUserActivity()
+                        tick()
+                        onModsChange(StickyMods())
+                        bridge.releaseAll()
+                    }
+                    .padding(horizontal = 9.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "REL",
+                    color = CeVColors.Amber,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp,
+                )
+            }
+        }
+
         Box(
             modifier = Modifier
                 .width(1.dp)
@@ -135,79 +254,100 @@ fun StickyModBar(
                 .background(CeVColors.Border),
         )
 
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            ModChip("SUPER", mods.meta) {
-                NativeCore.notifyUserActivity()
-                tick()
-                onModsChange(mods.copy(meta = cycleModLatch(mods.meta)))
+        Box(modifier = Modifier.weight(1f)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(scrollState),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ModChip("SUPER", mods.meta) {
+                    NativeCore.notifyUserActivity()
+                    tick()
+                    onModsChange(mods.copy(meta = cycleModLatch(mods.meta)))
+                }
+                ModChip("CTRL", mods.ctrl) {
+                    NativeCore.notifyUserActivity()
+                    tick()
+                    onModsChange(mods.copy(ctrl = cycleModLatch(mods.ctrl)))
+                }
+                ModChip("ALT", mods.alt) {
+                    NativeCore.notifyUserActivity()
+                    tick()
+                    onModsChange(mods.copy(alt = cycleModLatch(mods.alt)))
+                }
+                ModChip("SHIFT", mods.shift) {
+                    NativeCore.notifyUserActivity()
+                    tick()
+                    onModsChange(mods.copy(shift = cycleModLatch(mods.shift)))
+                }
+                QuickKeyChip("ESC") { tick(); sendKeyWithMods(EvdevKeys.ESC, mods, onModsChange, bridge = bridge) }
+                QuickKeyChip("TAB") { tick(); sendKeyWithMods(EvdevKeys.TAB, mods, onModsChange, bridge = bridge) }
+                QuickKeyChip("RET") {
+                    tick()
+                    val mask = mods.toBitmask()
+                    sendKeyWithMods(EvdevKeys.ENTER, mods, onModsChange, bridge = bridge)
+                    onLiveTextChange?.invoke(
+                        if (mask == 0 || mask == ModBits.LSHIFT) liveText.insertAtCursor("\n")
+                        else liveText.markDesynced(),
+                    )
+                }
+                QuickKeyChip("BKSP") {
+                    tick()
+                    val hasMods = mods.anyActive()
+                    sendKeyWithMods(EvdevKeys.BACKSPACE, mods, onModsChange, bridge = bridge)
+                    onLiveTextChange?.invoke(
+                        if (!hasMods) liveText.backspaceAtCursor() else liveText.markDesynced(),
+                    )
+                }
+                QuickKeyChip("←") {
+                    tick()
+                    val hasMods = mods.anyActive()
+                    sendKeyWithMods(EvdevKeys.LEFT, mods, onModsChange, bridge = bridge)
+                    onLiveTextChange?.invoke(
+                        if (!hasMods) liveText.moveCursorLeft() else liveText.markDesynced(),
+                    )
+                }
+                QuickKeyChip("↓") {
+                    tick()
+                    sendKeyWithMods(EvdevKeys.DOWN, mods, onModsChange, bridge = bridge)
+                    onLiveTextChange?.invoke(liveText.markDesynced())
+                }
+                QuickKeyChip("↑") {
+                    tick()
+                    sendKeyWithMods(EvdevKeys.UP, mods, onModsChange, bridge = bridge)
+                    onLiveTextChange?.invoke(liveText.markDesynced())
+                }
+                QuickKeyChip("→") {
+                    tick()
+                    val hasMods = mods.anyActive()
+                    sendKeyWithMods(EvdevKeys.RIGHT, mods, onModsChange, bridge = bridge)
+                    onLiveTextChange?.invoke(
+                        if (!hasMods) liveText.moveCursorRight() else liveText.markDesynced(),
+                    )
+                }
+                QuickKeyChip("REL") {
+                    NativeCore.notifyUserActivity()
+                    tick()
+                    onModsChange(StickyMods())
+                    bridge.releaseAll()
+                }
+                Spacer(Modifier.width(10.dp))
             }
-            ModChip("CTRL", mods.ctrl) {
-                NativeCore.notifyUserActivity()
-                tick()
-                onModsChange(mods.copy(ctrl = cycleModLatch(mods.ctrl)))
-            }
-            ModChip("ALT", mods.alt) {
-                NativeCore.notifyUserActivity()
-                tick()
-                onModsChange(mods.copy(alt = cycleModLatch(mods.alt)))
-            }
-            ModChip("SHIFT", mods.shift) {
-                NativeCore.notifyUserActivity()
-                tick()
-                onModsChange(mods.copy(shift = cycleModLatch(mods.shift)))
-            }
-            QuickKeyChip("ESC") { tick(); sendKeyWithMods(EvdevKeys.ESC, mods, onModsChange) }
-            QuickKeyChip("TAB") { tick(); sendKeyWithMods(EvdevKeys.TAB, mods, onModsChange) }
-            QuickKeyChip("RET") {
-                tick()
-                val mask = mods.toBitmask()
-                sendKeyWithMods(EvdevKeys.ENTER, mods, onModsChange)
-                onLiveTextChange?.invoke(
-                    if (mask == 0 || mask == ModBits.LSHIFT) liveText.insertAtCursor("\n")
-                    else liveText.markDesynced(),
+            if (scrollState.canScrollForward) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .width(18.dp)
+                        .height(38.dp)
+                        .background(
+                            Brush.horizontalGradient(
+                                colors = listOf(Color.Transparent, bgApp),
+                            ),
+                        ),
                 )
             }
-            QuickKeyChip("BKSP") {
-                tick()
-                val hasMods = mods.anyActive()
-                sendKeyWithMods(EvdevKeys.BACKSPACE, mods, onModsChange)
-                onLiveTextChange?.invoke(
-                    if (!hasMods) liveText.backspaceAtCursor() else liveText.markDesynced(),
-                )
-            }
-            QuickKeyChip("←") {
-                tick()
-                val hasMods = mods.anyActive()
-                sendKeyWithMods(EvdevKeys.LEFT, mods, onModsChange)
-                onLiveTextChange?.invoke(
-                    if (!hasMods) liveText.moveCursorLeft() else liveText.markDesynced(),
-                )
-            }
-            QuickKeyChip("↓") {
-                tick()
-                sendKeyWithMods(EvdevKeys.DOWN, mods, onModsChange)
-                onLiveTextChange?.invoke(liveText.markDesynced())
-            }
-            QuickKeyChip("↑") {
-                tick()
-                sendKeyWithMods(EvdevKeys.UP, mods, onModsChange)
-                onLiveTextChange?.invoke(liveText.markDesynced())
-            }
-            QuickKeyChip("→") {
-                tick()
-                val hasMods = mods.anyActive()
-                sendKeyWithMods(EvdevKeys.RIGHT, mods, onModsChange)
-                onLiveTextChange?.invoke(
-                    if (!hasMods) liveText.moveCursorRight() else liveText.markDesynced(),
-                )
-            }
-            Spacer(Modifier.width(4.dp))
         }
     }
 }
@@ -231,10 +371,10 @@ fun ModChip(label: String, state: ModLatch, onClick: () -> Unit) {
     }
     Box(
         modifier = Modifier
-            .height(36.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .height(38.dp)
+            .clip(RoundedCornerShape(9.dp))
             .background(bg)
-            .border(1.dp, border, RoundedCornerShape(8.dp))
+            .border(1.dp, border, RoundedCornerShape(9.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp),
         contentAlignment = Alignment.Center,
@@ -253,10 +393,10 @@ fun ModChip(label: String, state: ModLatch, onClick: () -> Unit) {
 private fun QuickKeyChip(label: String, onClick: () -> Unit) {
     Box(
         modifier = Modifier
-            .height(36.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .height(38.dp)
+            .clip(RoundedCornerShape(9.dp))
             .background(CeVColors.SurfaceElevated)
-            .border(1.dp, CeVColors.Border, RoundedCornerShape(8.dp))
+            .border(1.dp, CeVColors.Border, RoundedCornerShape(9.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp),
         contentAlignment = Alignment.Center,
@@ -279,6 +419,7 @@ fun SystemImeBridgeBar(
     onLiveTextChange: (LiveTextState) -> Unit,
     autoFocus: Boolean,
     isForeground: Boolean = true,
+    bridge: KeyBridge = LocalKeyBridge,
     modifier: Modifier = Modifier,
 ) {
     var liveMode by remember { mutableStateOf(true) }
@@ -302,6 +443,7 @@ fun SystemImeBridgeBar(
     val currentOnModsChange by rememberUpdatedState(onModsChange)
     val currentLiveText by rememberUpdatedState(liveText)
     val currentOnLiveTextChange by rememberUpdatedState(onLiveTextChange)
+    val currentBridge by rememberUpdatedState(bridge)
 
     val amberColor = CeVColors.Amber
     val (displayEcho, visualToLogical) = remember(liveText.text, amberColor) {
@@ -369,7 +511,7 @@ fun SystemImeBridgeBar(
             else -> 0
         }
         if (delta != 0) {
-            NativeCore.moveTextCursor(delta)
+            currentBridge.moveTextCursor(delta)
         }
         currentOnLiveTextChange(curState.copy(cursor = clampedTarget, statusNote = null))
     }
@@ -379,7 +521,7 @@ fun SystemImeBridgeBar(
         val normalized = delta.replace("\r\n", "\n").replace('\r', '\n')
         if (normalized == "\n") {
             val mask = activeMods.toBitmask()
-            sendKeyWithMods(EvdevKeys.ENTER, activeMods, currentOnModsChange)
+            sendKeyWithMods(EvdevKeys.ENTER, activeMods, currentOnModsChange, bridge = currentBridge)
             if (mask == 0 || mask == ModBits.LSHIFT) {
                 appendEcho("\n")
             } else {
@@ -395,7 +537,7 @@ fun SystemImeBridgeBar(
                 val nonShiftMods = activeMods.ctrl != ModLatch.OFF ||
                     activeMods.alt != ModLatch.OFF ||
                     activeMods.meta != ModLatch.OFF
-                sendKeyWithMods(code, activeMods, currentOnModsChange, extraMods = extra)
+                sendKeyWithMods(code, activeMods, currentOnModsChange, extraMods = extra, bridge = currentBridge)
                 if (nonShiftMods) {
                     currentOnLiveTextChange(currentLiveText.markDesynced())
                 } else {
@@ -406,7 +548,7 @@ fun SystemImeBridgeBar(
             }
         }
         appendEcho(normalized)
-        NativeCore.sendText(normalized)
+        currentBridge.sendText(normalized)
     }
 
     LaunchedEffect(liveText.text, liveText.cursor, textLayout, viewportWidthPx) {
@@ -454,31 +596,36 @@ fun SystemImeBridgeBar(
     }
 
     // Single unified input bar (tappable cursor, desync indicator, PULL + CLR)
-    Row(
+    Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 2.dp)
-            .heightIn(min = 46.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(CeVColors.SurfaceCard)
-            .border(
-                1.dp,
-                when {
-                    liveText.desynced -> CeVColors.Amber
-                    isFocused -> CeVColors.Amber
-                    else -> CeVColors.AmberStroke
-                },
-                RoundedCornerShape(12.dp),
-            )
-            .clickable {
-                NativeCore.notifyUserActivity()
-                focusRequester.requestFocus()
-                keyboardController?.show()
-            }
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+            .padding(horizontal = 10.dp, vertical = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(CeVColors.SurfaceCard)
+                .border(
+                    1.dp,
+                    when {
+                        liveText.desynced -> CeVColors.Amber
+                        isFocused -> CeVColors.Amber
+                        else -> CeVColors.AmberStroke
+                    },
+                    RoundedCornerShape(12.dp),
+                )
+                .clickable {
+                    NativeCore.notifyUserActivity()
+                    focusRequester.requestFocus()
+                    keyboardController?.show()
+                }
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
         Box(
             modifier = Modifier
                 .height(32.dp)
@@ -518,18 +665,27 @@ fun SystemImeBridgeBar(
                         fieldValue = next
                         return@BasicTextField
                     }
-                    val txt = next.text
-                    if (txt.isEmpty()) {
-                        popEcho()
-                        sendKeyWithMods(EvdevKeys.BACKSPACE, currentMods, currentOnModsChange)
-                    } else if (txt.startsWith(" ") && txt.length > 1) {
-                        dispatchLiveText(txt.substring(1))
-                    } else if (txt.endsWith(" ") && txt.length > 1) {
-                        dispatchLiveText(txt.dropLast(1))
-                    } else if (txt != " ") {
-                        dispatchLiveText(txt)
+                    // Track the IME buffer as-is and dispatch only the diff.
+                    // Resetting the field on every keystroke raced fast/composing IMEs
+                    // and dropped or duplicated characters.
+                    val prev = fieldValue.text
+                    val cur = next.text
+                    var common = 0
+                    val minLen = minOf(prev.length, cur.length)
+                    while (common < minLen && prev[common] == cur[common]) common++
+                    val deleted = prev.length - common
+                    if (deleted > 0) {
+                        repeat(deleted) {
+                            sendKeyWithMods(EvdevKeys.BACKSPACE, currentMods, currentOnModsChange, bridge = currentBridge)
+                        }
+                        var st = currentLiveText
+                        repeat(deleted) { st = st.backspaceAtCursor() }
+                        currentOnLiveTextChange(st)
                     }
-                    fieldValue = TextFieldValue(" ", TextRange(1))
+                    if (cur.length > common) {
+                        dispatchLiveText(cur.substring(common))
+                    }
+                    fieldValue = if (cur.isEmpty()) TextFieldValue(" ", TextRange(1)) else next
                 },
                 textStyle = TextStyle(
                     color = CeVColors.TextPrimary,
@@ -542,7 +698,7 @@ fun SystemImeBridgeBar(
                 keyboardActions = KeyboardActions(
                     onSend = {
                         if (!liveMode && fieldValue.text.isNotEmpty()) {
-                            NativeCore.sendText(fieldValue.text)
+                            currentBridge.sendText(fieldValue.text)
                             fieldValue = TextFieldValue("", TextRange(0))
                         }
                     },
@@ -597,11 +753,11 @@ fun SystemImeBridgeBar(
                             }
                             if (activeMods.anyActive()) {
                                 if (state != 0) {
-                                    sendKeyWithMods(mappedEvdev, activeMods, currentOnModsChange)
+                                    sendKeyWithMods(mappedEvdev, activeMods, currentOnModsChange, bridge = currentBridge)
                                 }
                                 true
                             } else {
-                                NativeCore.sendAndroidKey(native.keyCode, state)
+                                currentBridge.sendAndroidKey(native.keyCode, state)
                             }
                         } else {
                             false
@@ -706,7 +862,7 @@ fun SystemImeBridgeBar(
                         RoundedCornerShape(7.dp),
                     )
                     .clickable {
-                        NativeCore.pullText()
+                        currentBridge.pullText()
                         focusRequester.requestFocus()
                         keyboardController?.show()
                     }
@@ -748,10 +904,10 @@ fun SystemImeBridgeBar(
                     .background(CeVColors.Amber)
                     .clickable {
                         if (fieldValue.text.isNotEmpty()) {
-                            NativeCore.sendText(fieldValue.text)
+                            currentBridge.sendText(fieldValue.text)
                             fieldValue = TextFieldValue("", TextRange(0))
                         } else {
-                            sendKeyWithMods(EvdevKeys.ENTER, currentMods, currentOnModsChange)
+                            sendKeyWithMods(EvdevKeys.ENTER, currentMods, currentOnModsChange, bridge = currentBridge)
                         }
                     }
                     .padding(horizontal = 10.dp),
@@ -764,6 +920,16 @@ fun SystemImeBridgeBar(
                     modifier = Modifier.size(15.dp),
                 )
             }
+        }
+        }
+        if (liveMode && liveText.statusNote != null && liveText.text.isNotEmpty()) {
+            Text(
+                text = liveText.statusNote,
+                color = CeVColors.Amber,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.sp,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
         }
     }
 }

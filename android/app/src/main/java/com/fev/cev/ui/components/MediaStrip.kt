@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -25,6 +24,7 @@ import com.fev.cev.nativecore.MediaCmds
 import com.fev.cev.nativecore.NativeCore
 import com.fev.cev.ui.theme.CeVColors
 import com.fev.cev.ui.theme.CeVIcons
+import com.fev.cev.ui.theme.cevSliderColors
 import kotlin.math.roundToInt
 
 @Composable
@@ -133,12 +133,10 @@ fun MediaStrip(
                 },
                 onValueChangeFinished = { dragging = false },
                 valueRange = 0f..150f,
-                colors = SliderDefaults.colors(
-                    thumbColor = CeVColors.Amber,
-                    activeTrackColor = if (media.muted) CeVColors.TextMuted else CeVColors.Amber,
-                    inactiveTrackColor = CeVColors.Border,
+                colors = cevSliderColors(
+                    activeTrack = if (media.muted) CeVColors.TextMuted else CeVColors.Amber,
                 ),
-                modifier = Modifier.weight(1f).height(28.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 36.dp),
             )
 
             Text(

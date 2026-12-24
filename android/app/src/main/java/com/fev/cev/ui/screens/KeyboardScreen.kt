@@ -172,7 +172,7 @@ fun KeyboardScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .padding(horizontal = 6.dp, vertical = 4.dp),
+            .padding(horizontal = 10.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         Row(

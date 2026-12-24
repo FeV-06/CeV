@@ -556,6 +556,9 @@ fn dispatch_or_queue(frame: OwnedFrame) -> bool {
         }
     }
 
+    if matches!(&frame, OwnedFrame::MacroTrigger { name } if name.starts_with("cev.display.") || name.starts_with("cev.couch.")) {
+        return false; // Never replay desktop control or captured text after reconnect/resume.
+    }
     let Ok(mut q) = pending_actions().lock() else {
         return false;
     };
@@ -660,6 +663,7 @@ fn connect_internal(
     disconnect_internal("reconnect");
 
     let psk = decode_hex_32(psk_hex).ok_or_else(|| "Invalid 64-char hex key".to_string())?;
+    let _ = event_channel().0.send(serde_json::json!({"type":"text_sync","state":{"kind":"display_device","id":encode_hex(&cev_proto::crypto::device_key_id(&psk))}}).to_string());
     let addr_str = format!("{host}:{port}");
     let addr: SocketAddr = addr_str
         .to_socket_addrs()
@@ -673,9 +677,19 @@ fn connect_internal(
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(4)));
     enable_tcp_keepalive(&tcp);
 
+    // Fresh connection key prevents nonce reuse and cross-connection replay.
+    let client_nonce = random_bytes::<16>().map_err(|e| format!("rng: {e:?}"))?;
+    let mut negotiate = vec![0xCF];
+    negotiate.extend_from_slice(&cev_proto::crypto::device_key_id(&psk));
+    negotiate.extend_from_slice(&client_nonce);
+    write_tcp_frame(&mut tcp, &negotiate).map_err(|e|format!("session negotiation: {e}"))?;
+    let mut challenge = Vec::new();
+    if !read_tcp_frame(&mut tcp, &mut challenge).map_err(|e|e.to_string())? || challenge.len()!=17 || challenge[0]!=0xCF {return Err("Server requires updated CeV protocol".into());}
+    let mut server_nonce=[0u8;16];server_nonce.copy_from_slice(&challenge[1..]);
+    let key=derive_pairing_key(&psk,&client_nonce,&server_nonce,"cev-session-v2");
     let sid_bytes = random_bytes::<4>().map_err(|e| format!("rng: {e:?}"))?;
     let session_id = u32::from_le_bytes(sid_bytes);
-    let cipher = SessionCipher::new(&psk, session_id);
+    let cipher = SessionCipher::new(&key, session_id);
 
     // Synchronous Hello -> Welcome handshake so server registers session_id before any UDP packet
     let mut hello_plain = [0u8; 300];

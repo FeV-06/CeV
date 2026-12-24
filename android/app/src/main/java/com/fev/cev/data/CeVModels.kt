@@ -191,6 +191,7 @@ data class CeVSettings(
     val orientationMode: Int = 0, // 0 = Auto, 1 = Portrait, 2 = Landscape
     val idleDisconnectSecs: Int = 30, // 0 = Never, 30 = 30s idle disconnect
     val adaptiveRefreshRate: Boolean = true,
+    val displayMode: Int = 0, // 0 = Split (frame + instrument), 1 = Frame + slide-over pad
 )
 
 enum class ModLatch {

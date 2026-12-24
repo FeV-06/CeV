@@ -54,6 +54,18 @@
     - *Root cause:* `QrScannerSheet` bound `ProcessCameraProvider` to `MainActivity`'s `lifecycleOwner`, which stays `RESUMED` after `QrScannerSheet` leaves composition, and `onDispose` only shut down `analyzerExecutor` without calling `provider.unbindAll()` or `analysis.clearAnalyzer()`.
     - *Fix:* Track `boundProvider`, `boundAnalysis`, and `isDisposed`; unbind immediately on valid QR decode and inside `DisposableEffect.onDispose`, and guard `ProcessCameraProvider.getInstance` listener against `isDisposed`.
 
+14. **M3 `1.3.0` sliders/switches rendered lavender-gray tracks & `ConnectSheet` Back exited app:**
+    - *Root cause:* `Theme.kt` omitted `secondaryContainer`, `surfaceContainer*`, and `outlineVariant` in `darkColorScheme(...)`, causing M3 `1.3.0` `Slider`/`Switch` to fall back to purple baseline tokens; `MainActivity` swapped `ConnectSheet` via early return without a `BackHandler`, and `imePadding()` on `bottomBar` lifted the 3-tab bar above Gboard.
+    - *Fix:* Populate full M3 container tokens + shared `cevSliderColors()`/`cevSwitchColors()`/`cevTextFieldColors()`, overlay `ConnectSheet` with `AnimatedVisibility` + `BackHandler`, and apply `maxOf(bottomBar, ime)` padding to the `Scaffold` content container.
+
+15. **Small monospace badge text (`87Hz`) sat low inside `22dp` pills on HyperOS:**
+    - *Root cause:* Default `includeFontPadding = true` and un-trimmed ascent/descent metrics on OEM monospace fonts pushed `9sp` glyphs toward the bottom border of fixed-height `22dp` pills.
+    - *Fix:* Apply `PlatformTextStyle(includeFontPadding = false)` + `LineHeightStyle(Alignment.Center, Trim.Both)` with matched `lineHeight` on `TrackpadHzBadge`, `DRAG` badge, and `TrackpadGestureLabel`.
+
+16. **Static `dotGridBitmap` + displaced glow overlay caused double-dot ghosts instead of inward magnetic pull:**
+    - *Root cause:* Drawing displaced amber dots on top of a pre-rendered static `dotGridBitmap` left the original unmoved dots visible behind them.
+    - *Fix:* Precompute `gridX`/`gridY` `FloatArray`s in `onSizeChanged` and draw each dot once in `onDraw` with combined 3-wave ocean swell + `112dp`/`11.5dp` inward magnetic pull (zero `onDraw` allocations, `33ms` foreground-only idle loop, `0` redraws when backgrounded/idle/covered).
+
 ## Platform & Toolchain Quirks
 
 - **HyperOS / MIUI 3-finger vertical override:** `MiuiThreeGestureListener` in `system_server` steals simultaneous 3-finger vertical swipes (`ACTION_CANCEL`). Unprivileged apps cannot disable it; users must disable "Slide 3 fingers down to take a screenshot" in HyperOS settings or use CeV's `NIRI` 1F swipe mode.
