@@ -6,6 +6,22 @@ CeV pairs a zero-allocation Rust binary protocol (`0xC2` ChaCha20-Poly1305 AEAD 
 
 ---
 
+## Download
+
+Latest release: [v0.3.0](https://github.com/FeV-06/CeV/releases/tag/v0.3.0)
+
+- **Android:** `CeV-0.3.0.apk` (arm64-v8a, Android 8.0+) from the release assets
+- **Linux desktop:** `cevd` binary from the release assets, or build with `./scripts/build-all.sh`
+
+```bash
+install -Dm755 cevd ~/.local/bin/cevd
+cevd
+```
+
+Pair the Android app with the QR code `cevd` prints, or use LAN discovery with the 6-digit PIN.
+
+---
+
 ## Features
 
 ### Couch Mode (local builds)
