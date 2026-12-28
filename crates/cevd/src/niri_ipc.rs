@@ -390,6 +390,8 @@ pub fn map_named_action(name: &str, arg: Option<&str>) -> Result<Action, String>
         "focus-workspace-up" => NiriActionId::FocusWorkspaceUp,
         "focus-workspace-down" => NiriActionId::FocusWorkspaceDown,
         "focus-workspace-previous" => NiriActionId::FocusWorkspacePrevious,
+        "focus-workspace" => NiriActionId::FocusWorkspaceIndex,
+        "focus-workspace-name" => NiriActionId::FocusWorkspaceName,
         "screenshot" => NiriActionId::Screenshot,
         "screenshot-screen" => NiriActionId::ScreenshotScreen,
         "screenshot-window" => NiriActionId::ScreenshotWindow,

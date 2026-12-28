@@ -41,10 +41,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
@@ -52,6 +55,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -64,6 +68,7 @@ import com.fev.cev.nativecore.NiriActions
 import com.fev.cev.nativecore.PinchPhase
 import com.fev.cev.ui.components.StickyModBar
 import com.fev.cev.ui.components.SystemImeBridgeBar
+import com.fev.cev.ui.components.VerticalModStrip
 import com.fev.cev.ui.components.KeyBridge
 import com.fev.cev.ui.components.LocalKeyBridge
 import com.fev.cev.ui.theme.CeVColors
@@ -90,6 +95,7 @@ interface PointerSink {
     fun mouseButton(button: Int, pressed: Boolean)
     fun scroll(dxHi: Int, dyHi: Int)
     fun pinchZoom(delta: Int, phase: Int)
+    fun pinchZoomAt(delta: Int, phase: Int, cx: Float, cy: Float) = pinchZoom(delta, phase)
     fun niriAction(actionId: Int, argI32: Int, argStr: String)
     fun centerCursor()
 }
@@ -103,8 +109,14 @@ object LocalSink : PointerSink {
     override fun centerCursor() = NativeCore.centerCursor()
 }
 
-object DisplaySink : PointerSink {
-    override val pinchEnabled: Boolean = false
+class DisplaySink : PointerSink {
+    override val pinchEnabled: Boolean = true
+    /** When true, pinch / 2F drag modify the local Android view instead of the remote desktop. */
+    var viewMode: Boolean = false
+    /** Local view pinch: delta (hi-res units), focal x/y in screen pixels (negative = unknown). */
+    var onLocalZoom: ((Float, Float, Float) -> Unit)? = null
+    /** Local view two-finger pan in hi-res scroll units. */
+    var onLocalPan: ((Float, Float) -> Unit)? = null
     private val btnNames = mapOf(
         MouseBtn.LEFT to "left",
         MouseBtn.RIGHT to "right",
@@ -113,6 +125,7 @@ object DisplaySink : PointerSink {
         MouseBtn.EXTRA to "forward",
     )
     private var scrollRem = 0
+    private var zoomRem = 0f
 
     override fun mouseDelta(dxQ4: Int, dyQ4: Int) {
         if (dxQ4 == 0 && dyQ4 == 0) return
@@ -127,6 +140,10 @@ object DisplaySink : PointerSink {
     }
 
     override fun scroll(dxHi: Int, dyHi: Int) {
+        if (viewMode) {
+            onLocalPan?.invoke(dxHi.toFloat(), dyHi.toFloat())
+            return
+        }
         scrollRem += dyHi
         val notches = scrollRem / 120
         if (notches != 0) {
@@ -135,8 +152,19 @@ object DisplaySink : PointerSink {
         }
     }
 
-    override fun pinchZoom(delta: Int, phase: Int) {
-        // Remote zoom is intentionally not mapped yet.
+    override fun pinchZoom(delta: Int, phase: Int) = pinchZoomAt(delta, phase, -1f, -1f)
+
+    override fun pinchZoomAt(delta: Int, phase: Int, cx: Float, cy: Float) {
+        if (viewMode) {
+            onLocalZoom?.invoke(delta.toFloat(), cx, cy)
+            return
+        }
+        zoomRem += delta
+        val steps = (zoomRem / 120f).toInt()
+        if (steps != 0) {
+            zoomRem -= steps * 120f
+            NativeCore.sendMacro("cev.display.zoom:$steps")
+        }
     }
 
     override fun niriAction(actionId: Int, argI32: Int, argStr: String) {
@@ -183,6 +211,13 @@ fun TrackpadScreen(
     sink: PointerSink = LocalSink,
     keyBridge: KeyBridge = LocalKeyBridge,
     stackedLayout: Boolean = false,
+    overlay: Boolean = false,
+    chromeVisible: Boolean = true,
+    chromeAlpha: Float = 1f,
+    chromeTopInset: Dp = 54.dp,
+    imeShowTick: Int = 0,
+    onImeInputKey: (Int, Int) -> Unit = { _, _ -> },
+    onOverlayActivity: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -379,35 +414,93 @@ fun TrackpadScreen(
     }
 
     @Composable
-    fun TrackpadSurface(surfaceModifier: Modifier) {
-        val modeActive = hudState.dragLocked || gyroActive || scrollLocked || niriGestureMode
-        Column(
-            modifier = surfaceModifier
-                .clip(RoundedCornerShape(18.dp))
-                .background(CeVColors.SurfaceRecessed)
+    fun TouchCanvas(modifier: Modifier) {
+        AndroidView(
+            factory = { ctx ->
+                TrackpadTouchView(ctx).apply {
+                    this.sink = sink
+                    this.settings = settings
+                    this.niriGestureMode = niriGestureMode
+                    this.singleFingerScroll = singleFingerScroll
+                    this.animateWaves = animateWaves
+                    this.updatePalette(palette)
+                    this.onPointerClick = { currentOnDesktopPointerClick() }
+                    onStateUpdate = { fingers, drag, label, hz ->
+                        hudState.activeFingers = fingers
+                        hudState.dragLocked = drag
+                        if (label != null) hudState.lastGestureLabel = label
+                        if (hz != null) hudState.liveHz = hz
+                        if (fingers > 0) onOverlayActivity()
+                    }
+                }
+            },
+            update = { tv ->
+                tv.sink = sink
+                tv.settings = settings
+                tv.couch = couch
+                tv.niriGestureMode = niriGestureMode
+                tv.singleFingerScroll = singleFingerScroll
+                tv.animateWaves = animateWaves
+                tv.onPointerClick = { currentOnDesktopPointerClick() }
+                tv.updatePalette(palette)
+            },
+            modifier = modifier,
+        )
+    }
+
+    @Composable
+    fun TuningPill(modifier: Modifier = Modifier) {
+        Row(
+            modifier = modifier
+                .height(28.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(if (showTuning) CeVColors.AmberSubtle else CeVColors.SurfaceElevated)
                 .border(
-                    width = 1.dp,
-                    color = if (modeActive) CeVColors.Amber else CeVColors.Border,
-                    shape = RoundedCornerShape(18.dp),
-                ),
+                    1.dp,
+                    if (showTuning) CeVColors.Amber else CeVColors.Border,
+                    RoundedCornerShape(7.dp),
+                )
+                .clickable {
+                    NativeCore.notifyUserActivity()
+                    if (settings.hapticsEnabled) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    showTuning = !showTuning
+                }
+                .padding(horizontal = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            // Attached Top Mode Bezel (outside TrackpadTouchView bounds — zero accidental cursor jumps)
+            Icon(
+                imageVector = CeVIcons.Tune,
+                contentDescription = "Sensitivity",
+                tint = if (showTuning) CeVColors.Amber else CeVColors.TextSecondary,
+                modifier = Modifier.size(12.dp),
+            )
+            Text(
+                text = "${"%.2f".format(settings.pointerSensitivity)}x",
+                color = if (showTuning) CeVColors.Amber else CeVColors.TextPrimary,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 9.sp,
+            )
+        }
+    }
+
+    @Composable
+    fun TrayContent(modifier: Modifier) {
+        Row(
+            modifier = modifier,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .background(CeVColors.SurfaceCard)
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    // Compositor 1F swipe mode toggle (Niri / Hyprland)
+                // Compositor 1F swipe mode toggle (Niri / Hyprland) — inert in the TAP-only overlay
+                if (!overlay) {
                     BezelModePill(
                         label = compositorLabel,
                         active = niriGestureMode,
@@ -422,101 +515,141 @@ fun TrackpadScreen(
                             }
                         },
                     )
+                }
 
-                    if (!desktop) {
-                        // Gyro lock toggle pill
-                        BezelModePill(
-                            label = "GYRO",
-                            icon = CeVIcons.ScreenRotation,
-                            active = gyroLocked,
-                            onClick = {
-                                NativeCore.notifyUserActivity()
-                                if (settings.hapticsEnabled) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                                val next = !gyroLocked
-                                gyroLocked = next
-                                if (next) niriGestureMode = false
-                            },
-                        )
+                if (!desktop) {
+                    // Gyro lock toggle pill
+                    BezelModePill(
+                        label = "GYRO",
+                        icon = CeVIcons.ScreenRotation,
+                        active = gyroLocked,
+                        onClick = {
+                            NativeCore.notifyUserActivity()
+                            if (settings.hapticsEnabled) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            val next = !gyroLocked
+                            gyroLocked = next
+                            if (next) niriGestureMode = false
+                        },
+                    )
 
-                        // Live Gyro Re-Center button
-                        AnimatedVisibility(visible = gyroActive) {
-                            Box(
-                                modifier = Modifier
-                                    .height(36.dp)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .background(CeVColors.AmberSubtle)
-                                    .border(1.dp, CeVColors.AmberStroke, RoundedCornerShape(9.dp))
-                                    .clickable {
-                                        NativeCore.notifyUserActivity()
-                                        if (settings.hapticsEnabled) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                                        sink.centerCursor()
-                                    }
-                                    .padding(horizontal = 10.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = "CENTER",
-                                    color = CeVColors.Amber,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 10.sp,
-                                )
-                            }
+                    // Live Gyro Re-Center button
+                    AnimatedVisibility(visible = gyroActive) {
+                        Box(
+                            modifier = Modifier
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(CeVColors.AmberSubtle)
+                                .border(1.dp, CeVColors.AmberStroke, RoundedCornerShape(9.dp))
+                                .clickable {
+                                    NativeCore.notifyUserActivity()
+                                    if (settings.hapticsEnabled) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                    sink.centerCursor()
+                                }
+                                .padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "CENTER",
+                                color = CeVColors.Amber,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp,
+                            )
                         }
                     }
+                }
 
-                    // 1F Scroll Lock toggle pill
+                // 1F Scroll Lock toggle pill (trackpad-only; inert in the TAP overlay)
+                if (!overlay) {
                     BezelModePill(
                         label = if (scrollLocked) "1F SCR*" else "1F SCR",
                         active = scrollLocked,
                         onClick = { toggleScrollLock() },
                     )
-
-                    // Couch / Lens pills live in the same horizontal bezel tray
-                    if (!desktop && couch != null) {
-                        CouchTrayPills(couch, isConnected && isForeground)
-                    }
                 }
 
-                // Sensitivity drawer toggle pill
-                Row(
+                // Couch / scale pills live in the same horizontal bezel tray (Lens is removed in overlay)
+                if (couch != null) {
+                    CouchTrayPills(couch, isConnected && isForeground, showLens = !overlay)
+                }
+            }
+
+            // Sensitivity drawer toggle pill
+            TuningPill()
+        }
+    }
+
+    @Composable
+    fun GestureTelemetryRow(modifier: Modifier) {
+        Row(
+            modifier = modifier,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TrackpadGestureLabel(
+                hudState = hudState,
+                gyroActive = gyroActive,
+                scrollLocked = scrollLocked,
+                niriGestureMode = niriGestureMode,
+                compositorLabel = compositorLabel,
+                modifier = Modifier.weight(1f),
+            )
+
+            if (hudState.dragLocked) {
+                Box(
                     modifier = Modifier
-                        .height(36.dp)
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(if (showTuning) CeVColors.AmberSubtle else CeVColors.SurfaceElevated)
-                        .border(
-                            1.dp,
-                            if (showTuning) CeVColors.Amber else CeVColors.Border,
-                            RoundedCornerShape(9.dp),
-                        )
-                        .clickable {
-                            NativeCore.notifyUserActivity()
-                            if (settings.hapticsEnabled) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                            showTuning = !showTuning
-                        }
-                        .padding(horizontal = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        .height(22.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(CeVColors.Amber)
+                        .padding(horizontal = 7.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Icon(
-                        imageVector = CeVIcons.Tune,
-                        contentDescription = "Sensitivity",
-                        tint = if (showTuning) CeVColors.Amber else CeVColors.TextSecondary,
-                        modifier = Modifier.size(14.dp),
-                    )
                     Text(
-                        text = "${"%.2f".format(settings.pointerSensitivity)}x",
-                        color = if (showTuning) CeVColors.Amber else CeVColors.TextPrimary,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 10.sp,
+                        text = "DRAG",
+                        color = CeVColors.BgApp,
+                        style = TextStyle(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 9.5.sp,
+                            lineHeight = 10.sp,
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                            lineHeightStyle = LineHeightStyle(
+                                alignment = LineHeightStyle.Alignment.Center,
+                                trim = LineHeightStyle.Trim.Both,
+                            ),
+                        ),
                     )
                 }
             }
 
+            TrackpadHzBadge(hudState = hudState)
+        }
+    }
+
+    @Composable
+    fun TrackpadSurface(surfaceModifier: Modifier) {
+        val modeActive = hudState.dragLocked || gyroActive || scrollLocked || niriGestureMode
+        Column(
+            modifier = surfaceModifier
+                .clip(RoundedCornerShape(18.dp))
+                .background(CeVColors.SurfaceRecessed)
+                .border(
+                    width = 1.dp,
+                    color = if (modeActive) CeVColors.Amber else CeVColors.Border,
+                    shape = RoundedCornerShape(18.dp),
+                ),
+        ) {
+            // Attached Top Mode Bezel (outside TrackpadTouchView bounds — zero accidental cursor jumps)
+            TrayContent(
+                Modifier
+                    .fillMaxWidth()
+                    .background(CeVColors.SurfaceCard)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            )
+
             HorizontalDivider(thickness = 1.dp, color = CeVColors.BorderSubtle)
 
-            if (!desktop && couch != null && !imeVisible && !showTuning) {
+            if (couch != null && !imeVisible && !showTuning) {
                 CouchTrayNotice(couch, isConnected && isForeground)
                 AnimatedVisibility(visible = couch.lens) {
                     LensPreview(
@@ -533,88 +666,119 @@ fun TrackpadScreen(
                     .fillMaxWidth()
                     .background(CeVColors.SurfaceRecessed),
             ) {
-                AndroidView(
-                    factory = { ctx ->
-                        TrackpadTouchView(ctx).apply {
-                            this.sink = sink
-                            this.settings = settings
-                            this.niriGestureMode = niriGestureMode
-                            this.singleFingerScroll = singleFingerScroll
-                            this.animateWaves = animateWaves
-                            this.updatePalette(palette)
-                            this.onPointerClick = { currentOnDesktopPointerClick() }
-                            onStateUpdate = { fingers, drag, label, hz ->
-                                hudState.activeFingers = fingers
-                                hudState.dragLocked = drag
-                                if (label != null) hudState.lastGestureLabel = label
-                                if (hz != null) hudState.liveHz = hz
-                            }
-                        }
-                    },
-                    update = { tv ->
-                        tv.sink = sink
-                        tv.settings = settings
-                        tv.couch = couch
-                        tv.niriGestureMode = niriGestureMode
-                        tv.singleFingerScroll = singleFingerScroll
-                        tv.animateWaves = animateWaves
-                        tv.onPointerClick = { currentOnDesktopPointerClick() }
-                        tv.updatePalette(palette)
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                )
+                TouchCanvas(Modifier.fillMaxSize())
 
-                Row(
-                    modifier = Modifier
+                GestureTelemetryRow(
+                    Modifier
                         .fillMaxWidth()
                         .align(Alignment.TopCenter)
                         .padding(start = 12.dp, end = 30.dp, top = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TrackpadGestureLabel(
-                        hudState = hudState,
-                        gyroActive = gyroActive,
-                        scrollLocked = scrollLocked,
-                        niriGestureMode = niriGestureMode,
-                        compositorLabel = compositorLabel,
-                        modifier = Modifier.weight(1f),
-                    )
-
-                    if (hudState.dragLocked) {
-                        Box(
-                            modifier = Modifier
-                                .height(22.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(CeVColors.Amber)
-                                .padding(horizontal = 7.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "DRAG",
-                                color = CeVColors.BgApp,
-                                style = TextStyle(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 9.5.sp,
-                                    lineHeight = 10.sp,
-                                    platformStyle = PlatformTextStyle(includeFontPadding = false),
-                                    lineHeightStyle = LineHeightStyle(
-                                        alignment = LineHeightStyle.Alignment.Center,
-                                        trim = LineHeightStyle.Trim.Both,
-                                    ),
-                                ),
-                            )
-                        }
-                    }
-
-                    TrackpadHzBadge(hudState = hudState)
-                }
+                )
             }
         }
     }
 
-    if (isLandscape && !stackedLayout) {
+    if (overlay) {
+        val overlayDensity = LocalDensity.current
+        val imeInsetDp = with(overlayDensity) {
+            WindowInsets.ime.getBottom(overlayDensity).toDp()
+        }
+        Box(modifier.fillMaxSize()) {
+            if (imeVisible) {
+                // Live IME: no visible echo bar in the Screen tab — the hidden capture
+                // field still streams every key; only the right-edge modifier strip stays.
+                SystemImeBridgeBar(
+                    mods = mods,
+                    onModsChange = onModsChange,
+                    liveText = liveText,
+                    onLiveTextChange = onLiveTextChange,
+                    autoFocus = true,
+                    isForeground = isForeground,
+                    showTick = imeShowTick,
+                    bridge = keyBridge,
+                    onInputKey = onImeInputKey,
+                    barVisible = false,
+                    modifier = Modifier.align(Alignment.TopStart),
+                )
+                VerticalModStrip(
+                    mods = mods,
+                    onModsChange = onModsChange,
+                    imeVisible = true,
+                    onToggleIme = onToggleIme,
+                    haptics = settings.hapticsEnabled,
+                    bridge = keyBridge,
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 5.dp, bottom = imeInsetDp),
+                )
+            } else if (chromeVisible) {
+                // Left-side island: couch status pills + notice
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = 8.dp, top = chromeTopInset)
+                        .widthIn(max = 340.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (couch != null) {
+                        Row(
+                            modifier = Modifier
+                                .graphicsLayer(alpha = chromeAlpha)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(Color.Black.copy(alpha = 0.55f))
+                                .border(
+                                    1.dp,
+                                    CeVColors.AmberStroke.copy(alpha = 0.55f),
+                                    RoundedCornerShape(9.dp),
+                                )
+                                .padding(horizontal = 4.dp, vertical = 3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CouchTrayPills(couch, isConnected && isForeground, showLens = false)
+                        }
+                    }
+                    if (couch != null && !showTuning) {
+                        Box(Modifier.graphicsLayer(alpha = chromeAlpha)) {
+                            CouchTrayNotice(couch, isConnected && isForeground)
+                        }
+                    }
+                }
+                // Right-side island: tuning toggle + drawer
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(end = 8.dp, top = chromeTopInset),
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Box(Modifier.graphicsLayer(alpha = chromeAlpha)) { TuningPill() }
+                    if (showTuning) {
+                        Box(
+                            Modifier
+                                .width(280.dp)
+                                .graphicsLayer(alpha = chromeAlpha),
+                        ) {
+                            TuningDrawer()
+                        }
+                    }
+                }
+                // Right-edge vertical modifier strip (replaces the bottom mod strip)
+                VerticalModStrip(
+                    mods = mods,
+                    onModsChange = onModsChange,
+                    imeVisible = imeVisible,
+                    onToggleIme = onToggleIme,
+                    haptics = settings.hapticsEnabled,
+                    bridge = keyBridge,
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 5.dp)
+                        .graphicsLayer(alpha = chromeAlpha),
+                )
+            }
+        }
+    } else if (isLandscape && !stackedLayout) {
         Column(
             modifier = modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -781,25 +945,25 @@ private fun BezelModePill(
 ) {
     Row(
         modifier = Modifier
-            .height(36.dp)
-            .clip(RoundedCornerShape(9.dp))
+            .height(28.dp)
+            .clip(RoundedCornerShape(7.dp))
             .background(if (active) CeVColors.Amber else CeVColors.SurfaceElevated)
             .border(
                 1.dp,
                 if (active) CeVColors.AmberGlow else CeVColors.Border,
-                RoundedCornerShape(9.dp),
+                RoundedCornerShape(7.dp),
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         if (icon != null) {
             Icon(
                 imageVector = icon,
                 contentDescription = label,
                 tint = if (active) CeVColors.BgApp else CeVColors.TextSecondary,
-                modifier = Modifier.size(13.dp),
+                modifier = Modifier.size(12.dp),
             )
         }
         Text(
@@ -807,7 +971,7 @@ private fun BezelModePill(
             color = if (active) CeVColors.BgApp else CeVColors.TextPrimary,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Bold,
-            fontSize = 10.sp,
+            fontSize = 9.sp,
             maxLines = 1,
         )
     }
@@ -947,13 +1111,13 @@ private class TrackpadTouchView(context: Context) : View(context) {
     var sink: PointerSink = LocalSink
     var couch: CouchState? = null
     private var desktopPinch: CouchState? = null
-    private fun routePinch(delta: Int, phase: Int) {
+    private fun routePinch(delta: Int, phase: Int, cx: Float = -1f, cy: Float = -1f) {
         if (phase == PinchPhase.START) {
             desktopPinch = couch?.takeIf { it.zooming }
             desktopPinch?.resetPinch()
         }
         val desktop = desktopPinch
-        if (desktop == null) sink.pinchZoom(delta, phase)
+        if (desktop == null) sink.pinchZoomAt(delta, phase, cx, cy)
         else if (phase == PinchPhase.STEP) desktop.pinchBy(delta)
         if (phase == PinchPhase.END) desktopPinch = null
     }
@@ -1349,7 +1513,7 @@ private class TrackpadTouchView(context: Context) : View(context) {
         val deltaHi = zoomRemHi.roundToInt()
         if (abs(deltaHi) >= 8) {
             zoomRemHi -= deltaHi
-            routePinch(deltaHi, PinchPhase.STEP)
+            routePinch(deltaHi, PinchPhase.STEP, (x0 + x1) * 0.5f, (y0 + y1) * 0.5f)
             if (sink.pinchEnabled) {
                 emitState(
                     2,

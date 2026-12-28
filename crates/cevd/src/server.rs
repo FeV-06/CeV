@@ -3,7 +3,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,9 @@ use cev_proto::crypto::{
     derive_pairing_key, encode_hex, new_ephemeral_keypair, pairing_mac, random_bytes,
     seal_psk_grant,
 };
-use cev_proto::wire::{DISCOVERY_MAGIC, Frame};
+use cev_proto::wire::{
+    DISCOVERY_MAGIC, Frame, VIDEO_CHUNK_MAX, VIDEO_CODEC_H264, VIDEO_FLAG_KEYFRAME,
+};
 use cev_proto::{MAX_PACKET_SIZE, PROTO_VERSION};
 use serde::Serialize;
 
@@ -44,10 +47,17 @@ pub struct TcpClientEntry {
     pub sid: u32,
     pub active: bool,
     pub tx: mpsc::Sender<Vec<u8>>,
+    pub queued_bytes: Arc<AtomicUsize>,
     pub cipher: Option<Arc<SessionCipher>>,
 
     pub resume_epoch: u64,
     pub device_id: Option<[u8; 32]>,
+}
+
+pub struct VideoStreamSession {
+    pub stream: crate::video_stream::VideoStream,
+    pub owner_sid: u32,
+    pub owner_device: [u8; 32],
 }
 
 pub struct SharedState {
@@ -71,8 +81,48 @@ pub struct SharedState {
     pub pairing_enrollment: Mutex<()>,
     pub tcp_send_order: Mutex<()>,
     pub remote_display: Mutex<crate::remote_display::RemoteDisplay>,
+    pub video_stream: Mutex<Option<VideoStreamSession>>,
+    /// Wayland socket name of the active display view (nested Niri / existing Wayland); None for X11/none.
+    pub active_view_wayland: Mutex<Option<String>>,
     pub couch: crate::couch::Controller,
     pub lens: crate::couch::lens::Lens,
+    /// Cached device registry (mtime-checked) so hot paths never read the file per event.
+    pub registry_cache: Mutex<RegistryCache>,
+    /// EMA of host-side touch receive→uinput inject latency, in microseconds.
+    pub touch_inject_us: AtomicU64,
+}
+
+#[derive(Default)]
+pub struct RegistryCache {
+    checked_at: Option<Instant>,
+    stamp: Option<(std::time::SystemTime, u64)>,
+    registry: Option<crate::device_store::Registry>,
+}
+
+impl SharedState {
+    /// Authorization check backed by a cached registry. The file is re-read at most every
+    /// 250 ms or when its mtime/length changes, so revocation still takes effect quickly
+    /// without a disk read per touch event or video frame.
+    pub fn device_authorized(&self, id: &[u8; 32]) -> bool {
+        let Ok(mut cache) = self.registry_cache.lock() else {
+            return false;
+        };
+        let fresh = cache
+            .checked_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+        if !fresh {
+            let stamp = std::fs::metadata(&self.device_registry_path)
+                .ok()
+                .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+            cache.checked_at = Some(Instant::now());
+            if cache.stamp != stamp || cache.registry.is_none() {
+                cache.registry =
+                    crate::device_store::Registry::load(&self.device_registry_path).ok();
+                cache.stamp = stamp;
+            }
+        }
+        cache.registry.as_ref().is_some_and(|r| r.authorize(id))
+    }
 }
 
 impl SharedState {
@@ -143,6 +193,18 @@ impl SharedState {
         self.broadcast_frame(&Frame::TextSync { json }, 3 + json.len());
     }
 
+    fn send_display_owner_text(&self, json: &str) {
+        let owner = self.remote_display.lock().ok().and_then(|d| d.owner());
+        let Some(owner) = owner else { return; };
+        let allowed = crate::device_store::Registry::load(&self.device_registry_path)
+            .map(|registry| registry.authorize(&owner)).unwrap_or(false);
+        if !allowed { return; }
+        let targets: Vec<_> = self.tcp_clients.lock().unwrap().iter()
+            .filter(|c| c.active && c.device_id == Some(owner) && c.cipher.is_some() && c.resume_epoch == crate::resume::epoch().load(Ordering::SeqCst))
+            .map(|c| (c.sid, c.tx.clone())).collect();
+        for (sid, tx) in targets { self.send_text_sync_to(sid, Some(&tx), json); }
+    }
+
     pub fn focused_window_meta(&self) -> (u64, String) {
         let raw = self.latest_niri_json.lock().unwrap().clone();
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -187,15 +249,44 @@ impl SharedState {
                 })
                 .and_then(|c| c.device_id)
         });
-        let permitted = device
-            .and_then(|id| {
-                crate::device_store::Registry::load(&self.device_registry_path)
-                    .ok()
-                    .map(|r| r.authorize(&id))
+        let permitted = device.is_some_and(|id| self.device_authorized(&id));
+        if let Some(value) = request.strip_prefix("cev.display.touch:") {
+            if permitted {
+                if let (Some(device_id), Ok(mut display)) = (device, self.remote_display.lock()) {
+                    let _ = display
+                        .authorize_owner(device_id, false)
+                        .and_then(|()| display.touch(value));
+                }
+            }
+            // High-rate touch stream: no TextSync reply per event.
+            return;
+        }
+        if request == "cev.display.stats" {
+            let queued = self
+                .tcp_clients
+                .lock()
+                .ok()
+                .and_then(|c| c.iter().find(|c| c.sid == sid).map(|c| c.queued_bytes.load(Ordering::Relaxed)))
+                .unwrap_or(0);
+            let (active, fps, bitrate) = self
+                .video_stream
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| (true, s.stream.fps, s.stream.bitrate_kbps)))
+                .unwrap_or((false, 0, 0));
+            let json = serde_json::json!({
+                "kind": "display_stats",
+                "inject_us": self.touch_inject_us.load(Ordering::Relaxed),
+                "queued": queued,
+                "active": active,
+                "fps": fps,
+                "bitrate": bitrate,
             })
-            .unwrap_or(false);
-        if let Some(op) = request.strip_prefix("cev.display.lens:") {
-            let result = if permitted {
+            .to_string();
+            self.send_text_sync_to(sid, Some(tx), &json);
+            return;
+        }
+        if let Some(op) = request.strip_prefix("cev.display.lens:") {            let result = if permitted {
                 self.lens.request(sid, op, |v| {
                     self.send_text_sync_to(sid, Some(tx), &v.to_string())
                 })
@@ -212,6 +303,117 @@ impl SharedState {
             }
             return;
         }
+        if request == "cev.display.workspaces" {
+            let result: Result<Vec<serde_json::Value>, String> = if !permitted {
+                Err(
+                    "remote desktop permission denied; check pairing or use a fresh QR or PIN"
+                        .to_owned(),
+                )
+            } else {
+                (|| {
+                    let mut display = self
+                        .remote_display
+                        .lock()
+                        .map_err(|_| "display state poisoned".to_string())?;
+                    display.authorize_owner(device.ok_or("missing device identity")?, false)?;
+                    display.workspaces()
+                })()
+            };
+            let json = match result {
+                Ok(list) => {
+                    serde_json::json!({"kind":"display_workspaces","workspaces":list}).to_string()
+                }
+                Err(error) => {
+                    serde_json::json!({"kind":"display_workspaces","error":error}).to_string()
+                }
+            };
+            self.send_text_sync_to(sid, Some(tx), &json);
+            return;
+        }
+        if let Some(arg) = request.strip_prefix("cev.display.stream:") {
+            let reply = if !permitted {
+                Err("remote desktop permission denied; check pairing or use a fresh QR or PIN"
+                    .to_owned())
+            } else {
+                (|| -> Result<serde_json::Value, String> {
+                    let device_id = device.ok_or("missing device identity")?;
+                    let mut parts = arg.split(':');
+                    let mode = parts.next().unwrap_or("");
+                    let profile = parts.next().unwrap_or("high");
+                    if mode == "stop" {
+                        self.stop_video_stream();
+                        return Ok(
+                            serde_json::json!({"kind":"display_stream","active":false}),
+                        );
+                    }
+                    let existing = match mode {
+                        "existing" => true,
+                        "remote" => false,
+                        _ => return Err("unknown stream mode".into()),
+                    };
+                    // Network-aware profile: the phone picks it from its active transport
+                    // (wifi/ethernet -> high, cellular -> low, unknown -> balanced).
+                    let (profile_name, fps, bitrate_kbps) = stream_profile(profile);
+                    let (display_name, runtime) = {
+                        let mut display = self
+                            .remote_display
+                            .lock()
+                            .map_err(|_| "display state poisoned")?;
+                        if let Some(owner) = display.owner() {
+                            let still_allowed = self.device_authorized(&owner);
+                            if !still_allowed {
+                                display.end()?;
+                            }
+                        }
+                        if existing {
+                            display.claim_existing(device_id)?;
+                        } else {
+                            display.authorize_owner(device_id, false)?;
+                        }
+                        display.stream_target(existing)?
+                    };
+                    self.stop_video_stream();
+                    let stream = crate::video_stream::VideoStream::start(
+                        &display_name,
+                        &runtime,
+                        fps,
+                        bitrate_kbps,
+                    )?;
+                    let info = serde_json::json!({
+                        "kind":"display_stream",
+                        "active":true,
+                        "codec":"h264",
+                        "width":stream.width,
+                        "height":stream.height,
+                        "fps":stream.fps,
+                        "profile":profile_name,
+                        "bitrate":bitrate_kbps,
+                    });
+                    let mut slot = self
+                        .video_stream
+                        .lock()
+                        .map_err(|_| "video stream state poisoned")?;
+                    *slot = Some(VideoStreamSession {
+                        stream,
+                        owner_sid: sid,
+                        owner_device: device_id,
+                    });
+                    Ok(info)
+                })()
+            };
+            let json = match reply {
+                Ok(info) => info.to_string(),
+                Err(error) => serde_json::json!({
+                    "kind":"display_stream",
+                    "active":false,
+                    "error":error,
+                })
+                .to_string(),
+            };
+            self.send_text_sync_to(sid, Some(tx), &json);
+            self.sync_active_view_wayland();
+            return;
+        }
         let result = if !permitted {
             Err(
                 "remote desktop permission denied; check pairing or use a fresh QR or PIN"
@@ -224,10 +426,9 @@ impl SharedState {
                     .lock()
                     .map_err(|_| "display state poisoned")?;
                 if let Some(owner) = display.owner() {
-                    let still_allowed =
-                        crate::device_store::Registry::load(&self.device_registry_path)?
-                            .authorize(&owner);
+                    let still_allowed = self.device_authorized(&owner);
                     if !still_allowed {
+                        self.stop_video_stream();
                         display.end()?;
                     }
                 }
@@ -260,6 +461,18 @@ impl SharedState {
                 }
                 if let Some(value) = request.strip_prefix("cev.display.click:") {
                     display.click(value)?;
+                    return Ok(Vec::new());
+                }
+                if let Some(value) = request.strip_prefix("cev.display.rclick:") {
+                    display.right_click_at(value)?;
+                    return Ok(Vec::new());
+                }
+                if let Some(value) = request.strip_prefix("cev.display.zoom:") {
+                    display.zoom(value)?;
+                    return Ok(Vec::new());
+                }
+                if let Some(value) = request.strip_prefix("cev.display.move-to:") {
+                    display.move_to(value)?;
                     return Ok(Vec::new());
                 }
                 if let Some(value) = request.strip_prefix("cev.display.move:") {
@@ -297,10 +510,12 @@ impl SharedState {
                         Ok(Vec::new())
                     }
                     "cev.display.end" => {
+                        self.stop_video_stream();
                         display.end()?;
                         Ok(Vec::new())
                     }
                     "cev.display.pause" => {
+                        self.stop_video_stream();
                         display.stop_video();
                         display.release_existing();
                         Ok(Vec::new())
@@ -334,6 +549,7 @@ impl SharedState {
                 self.send_text_sync_to(sid, Some(tx), &json);
             }
         }
+        self.sync_active_view_wayland();
     }
 
     fn session_cipher(&self, sid: u32) -> Option<Arc<SessionCipher>> {
@@ -343,6 +559,60 @@ impl SharedState {
             .iter()
             .find(|c| c.sid == sid)
             .and_then(|c| c.cipher.clone())
+    }
+
+    fn stop_video_stream(&self) {
+        if let Ok(mut slot) = self.video_stream.lock() {
+            if let Some(mut session) = slot.take() {
+                session.stream.stop();
+            }
+        }
+    }
+
+    /// Mirror the active display view's Wayland socket so the `zwp_input_method_v2`
+    /// watcher can emit `text_focus` (auto-open live IME / auto-zoom) for it.
+    fn sync_active_view_wayland(&self) {
+        let wl = self
+            .remote_display
+            .lock()
+            .ok()
+            .and_then(|d| d.active_wayland_display());
+        if let Ok(mut g) = self.active_view_wayland.lock() {
+            *g = wl;
+        }
+    }
+
+    fn send_frame_counted_to(
+        &self,
+        session_id: u32,
+        tx: &mpsc::Sender<Vec<u8>>,
+        frame: &Frame<'_>,
+        cap: usize,
+        queued: &Arc<AtomicUsize>,
+    ) {
+        let mut plain = vec![0u8; cap];
+        let Ok(plen) = frame.encode(&mut plain) else {
+            return;
+        };
+        let mut sealed = vec![0u8; plen + 32];
+        let _order = self.tcp_send_order.lock().unwrap();
+        let device_cipher = self.session_cipher(session_id);
+        let cipher = device_cipher.as_deref().unwrap_or(&self.cipher);
+        if let Ok(slen) = cipher.seal_into_session(
+            Direction::ServerToClient,
+            session_id,
+            FLAG_DATA,
+            &plain[..plen],
+            &mut sealed,
+        ) {
+            sealed.truncate(slen);
+            queued.fetch_add(sealed.len(), Ordering::Relaxed);
+            if tx.send(sealed).is_err() {
+                let _ = queued.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(plen))
+                });
+            }
+        }
     }
 
     fn send_frame_to(
@@ -368,7 +638,21 @@ impl SharedState {
             &mut sealed,
         ) {
             sealed.truncate(slen);
-            let _ = tx.send(sealed);
+            let queued = self.tcp_clients.lock().ok().and_then(|c| {
+                c.iter()
+                    .find(|c| c.sid == session_id)
+                    .map(|c| c.queued_bytes.clone())
+            });
+            if let Some(queued) = queued.as_ref() {
+                queued.fetch_add(sealed.len(), Ordering::Relaxed);
+            }
+            if tx.send(sealed).is_err() {
+                if let Some(queued) = queued.as_ref() {
+                    let _ = queued.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                        Some(v.saturating_sub(plen))
+                    });
+                }
+            }
         }
     }
 
@@ -467,7 +751,14 @@ impl SharedState {
                 return true;
             };
             sealed.truncate(slen);
-            c.tx.send(sealed).is_ok()
+            c.queued_bytes.fetch_add(sealed.len(), Ordering::Relaxed);
+            if c.tx.send(sealed).is_err() {
+                let _ = c.queued_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(plen))
+                });
+                return false;
+            }
+            true
         });
     }
 
@@ -513,6 +804,37 @@ impl SharedState {
         }
     }
 
+    /// Low-latency touch lane: no string parsing, no registry disk read per event.
+    /// Authorization is the cached device grant plus display ownership.
+    fn handle_touch(&self, sid: u32, phase: u8, slot: u8, x: u16, y: u16) {
+        let device = self.tcp_clients.lock().ok().and_then(|c| {
+            c.iter()
+                .find(|c| {
+                    c.sid == sid
+                        && sid != 0
+                        && c.cipher.is_some()
+                        && c.active
+                        && c.resume_epoch == crate::resume::epoch().load(Ordering::SeqCst)
+                })
+                .and_then(|c| c.device_id)
+        });
+        let Some(device) = device else { return };
+        if !self.device_authorized(&device) {
+            return;
+        }
+        let started = Instant::now();
+        if let Ok(mut display) = self.remote_display.lock() {
+            let _ = display
+                .authorize_owner(device, false)
+                .and_then(|()| display.touch_raw(phase, slot, x, y));
+        }
+        let us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let prev = self.touch_inject_us.load(Ordering::Relaxed);
+        // EMA (alpha = 1/8) so the HUD shows a stable host inject figure.
+        let next = if prev == 0 { us } else { prev - prev / 8 + us / 8 };
+        self.touch_inject_us.store(next, Ordering::Relaxed);
+    }
+
     pub fn handle_frame(
         self: &Arc<Self>,
         session_id: u32,
@@ -545,6 +867,14 @@ impl SharedState {
                 if let Ok(mut ui) = self.uinput.lock() {
                     let _ = ui.key_combo(mods, count, &codes);
                 }
+            }
+            Frame::Touch {
+                phase,
+                slot,
+                x,
+                y,
+            } => {
+                self.handle_touch(session_id, phase, slot, x, y);
             }
             Frame::TextInput { text } => {
                 self.type_text_nonblocking(text);
@@ -667,6 +997,7 @@ impl SharedState {
             }
             Frame::ClientState { active } => {
                 if !active && reply_tx.is_some() {
+                    self.stop_video_stream();
                     self.couch.release(session_id);
                     self.lens.clear(session_id);
                 }
@@ -739,7 +1070,8 @@ impl SharedState {
             | Frame::Welcome { .. }
             | Frame::StateSync { .. }
             | Frame::MediaSync { .. }
-            | Frame::TextSync { .. } => {}
+            | Frame::TextSync { .. }
+            | Frame::VideoChunk { .. } => {}
         }
     }
 
@@ -1046,8 +1378,12 @@ pub fn run_server(
         pairing_enrollment: Mutex::new(()),
         tcp_send_order: Mutex::new(()),
         remote_display: Mutex::new(crate::remote_display::RemoteDisplay::new()),
+        video_stream: Mutex::new(None),
+        active_view_wayland: Mutex::new(None),
         couch: Default::default(),
         lens: Default::default(),
+        registry_cache: Mutex::new(RegistryCache::default()),
+        touch_inject_us: AtomicU64::new(0),
         device_registry_path: crate::config::config_dir().join("devices.json"),
     });
 
@@ -1081,6 +1417,9 @@ pub fn run_server(
         );
     }
 
+    // Hardware video stream pump (Wayland screencopy -> NVENC -> VideoChunk)
+    spawn_video_pump(state.clone());
+
     // PipeWire + MPRIS live media watcher
     {
         let st = state.clone();
@@ -1104,12 +1443,47 @@ pub fn run_server(
         }));
     }
     {
-        let st = state.clone();
-        spawn_wayland_im_watcher(Arc::new(move |reason| {
-            if st.has_active_clients.load(Ordering::Relaxed) {
-                st.emit_desync(reason);
-            }
-        }));
+        let st_target = state.clone();
+        let st_desync = state.clone();
+        let st_focus = state.clone();
+        let st_empty = state.clone();
+        spawn_wayland_im_watcher(
+            Arc::new(move || {
+                let name = st_target
+                    .active_view_wayland
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())?;
+                let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| {
+                        std::path::PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }))
+                    });
+                Some((runtime.join(&name), format!("view:{name}")))
+            }),
+            Arc::new(move |reason| {
+                if st_desync.has_active_clients.load(Ordering::Relaxed) {
+                    st_desync.emit_desync(reason);
+                }
+            }),
+            Arc::new(move |active| {
+                let wayland_view = st_focus
+                    .active_view_wayland
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .is_some();
+                if !wayland_view {
+                    return;
+                }
+                let json = serde_json::json!({"kind": "text_focus", "active": active}).to_string();
+                st_focus.send_display_owner_text(&json);
+            }),
+            Arc::new(move |empty| {
+                let json = serde_json::json!({"kind":"text_empty", "empty":empty}).to_string();
+                st_empty.send_display_owner_text(&json);
+            }),
+        );
     }
 
     // Auto-ADB reverse watcher
@@ -1254,6 +1628,186 @@ struct DiscoveryReply<'a> {
     niri: bool,
     pairing: bool,
     proto: u8,
+}
+
+/// Video backlog limit: allow at most ~150 ms of encoded video to sit in the TCP send queue
+/// (minimum 64 KB) so a slow phone link never turns into a multi-second input/video delay.
+fn video_backlog_limit(bitrate_kbps: u32) -> usize {
+    ((bitrate_kbps as usize) * 1000 / 8 * 150 / 1000).max(65_536)
+}
+
+/// Network-aware stream profile chosen by the phone from its active transport.
+fn stream_profile(name: &str) -> (&'static str, u32, u32) {
+    match name {
+        "low" => ("low", 30, 2_500),
+        "balanced" => ("balanced", 60, 5_000),
+        _ => ("high", 120, 12_000),
+    }
+}
+
+enum PumpAction {
+    Idle,
+    Frames((u32, [u8; 32]), Vec<crate::video_stream::EncodedFrame>, usize),
+    Stop(u32, Option<String>),
+}
+
+fn spawn_video_pump(state: Arc<SharedState>) {
+    std::thread::Builder::new()
+        .name("cev-video-pump".into())
+        .spawn(move || {
+            let mut drop_until_keyframe = false;
+            let mut last_owner: Option<(u32, [u8; 32])> = None;
+            loop {
+                let action = {
+                    let mut guard = match state.video_stream.lock() {
+                        Ok(g) => g,
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(20));
+                            continue;
+                        }
+                    };
+                    let Some(session) = guard.as_mut() else {
+                        drop(guard);
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    };
+                    let owner = (session.owner_sid, session.owner_device);
+                    if last_owner != Some(owner) {
+                        last_owner = Some(owner);
+                        drop_until_keyframe = false;
+                    }
+                    match session.stream.recv_timeout(Duration::from_millis(5)) {
+                        Ok(first) => {
+                            let limit = video_backlog_limit(session.stream.bitrate_kbps);
+                            let mut frames = vec![first];
+                            while let Ok(next) = session.stream.try_recv() {
+                                frames.push(next);
+                                if frames.len() >= 16 {
+                                    break;
+                                }
+                            }
+                            // Latest-wins: when a burst is already queued, jump to the newest
+                            // keyframe and discard everything before it (P-frames after a gap
+                            // are undecodable). If the burst has no keyframe, wait for the next.
+                            if frames.len() > 1 {
+                                if let Some(idx) = frames.iter().rposition(|f| f.keyframe) {
+                                    frames.drain(..idx);
+                                } else {
+                                    drop_until_keyframe = true;
+                                    frames.clear();
+                                }
+                            }
+                            PumpAction::Frames(owner, frames, limit)
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            if let Some(error) = session.stream.error() {
+                                PumpAction::Stop(owner.0, Some(error))
+                            } else if session.stream.is_stopped() {
+                                PumpAction::Stop(owner.0, Some("stream stopped".into()))
+                            } else {
+                                PumpAction::Idle
+                            }
+                        }
+                        Err(RecvTimeoutError::Disconnected) => {
+                            PumpAction::Stop(owner.0, Some("stream ended".into()))
+                        }
+                    }
+                };
+                match action {
+                    PumpAction::Idle => {}
+                    PumpAction::Stop(sid, error) => {
+                        state.stop_video_stream();
+                        last_owner = None;
+                        if let Some(tx) = state
+                            .tcp_clients
+                            .lock()
+                            .ok()
+                            .and_then(|c| c.iter().find(|c| c.sid == sid).map(|c| c.tx.clone()))
+                        {
+                            let json = serde_json::json!({
+                                "kind":"display_stream",
+                                "active":false,
+                                "error":error,
+                            })
+                            .to_string();
+                            state.send_text_sync_to(sid, Some(&tx), &json);
+                        }
+                    }
+                    PumpAction::Frames((sid, device), frames, backlog_limit) => {
+                        let authorized = state.device_authorized(&device);
+                        let target = state.tcp_clients.lock().ok().and_then(|clients| {
+                            clients
+                                .iter()
+                                .find(|c| {
+                                    c.sid == sid
+                                        && c.device_id == Some(device)
+                                        && c.cipher.is_some()
+                                        && c.active
+                                        && c.resume_epoch
+                                            == crate::resume::epoch().load(Ordering::SeqCst)
+                                })
+                                .map(|c| (c.tx.clone(), c.queued_bytes.clone()))
+                        });
+                        let Some((tx, queued)) = target.filter(|_| authorized) else {
+                            state.stop_video_stream();
+                            last_owner = None;
+                            if let Some(tx) = state.tcp_clients.lock().ok().and_then(|c| {
+                                c.iter().find(|c| c.sid == sid).map(|c| c.tx.clone())
+                            }) {
+                                let json = serde_json::json!({
+                                    "kind":"display_stream",
+                                    "active":false,
+                                    "error":"owner disconnected or unauthorized",
+                                })
+                                .to_string();
+                                state.send_text_sync_to(sid, Some(&tx), &json);
+                            }
+                            continue;
+                        };
+                        for frame in frames {
+                            if queued.load(Ordering::Relaxed) > backlog_limit {
+                                drop_until_keyframe = true;
+                            }
+                            if drop_until_keyframe {
+                                if !frame.keyframe {
+                                    continue;
+                                }
+                                drop_until_keyframe = false;
+                            }
+                            let chunks: Vec<&[u8]> =
+                                frame.data.chunks(VIDEO_CHUNK_MAX).collect();
+                            let count = chunks.len();
+                            if count == 0 || count > u16::MAX as usize {
+                                continue;
+                            }
+                            let flags = if frame.keyframe {
+                                VIDEO_FLAG_KEYFRAME
+                            } else {
+                                0
+                            };
+                            for (index, chunk) in chunks.into_iter().enumerate() {
+                                let chunk_frame = Frame::VideoChunk {
+                                    seq: frame.seq,
+                                    flags,
+                                    codec: VIDEO_CODEC_H264,
+                                    chunk_index: index as u16,
+                                    chunk_count: count as u16,
+                                    payload: chunk,
+                                };
+                                state.send_frame_counted_to(
+                                    sid,
+                                    &tx,
+                                    &chunk_frame,
+                                    3 + 13 + chunk.len(),
+                                    &queued,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .ok();
 }
 
 fn spawn_discovery_responder(state: Arc<SharedState>) {
@@ -1514,6 +2068,7 @@ fn handle_tcp_client(state: Arc<SharedState>, mut stream: TcpStream) {
     }
     let client_id = state.next_client_id.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let queued_bytes = Arc::new(AtomicUsize::new(0));
     {
         let mut clients = state.tcp_clients.lock().unwrap();
         clients.push(TcpClientEntry {
@@ -1521,6 +2076,7 @@ fn handle_tcp_client(state: Arc<SharedState>, mut stream: TcpStream) {
             sid: 0,
             active: true,
             tx: tx.clone(),
+            queued_bytes: queued_bytes.clone(),
             cipher: selected_cipher.clone(),
             device_id: selected_device,
             resume_epoch: crate::resume::epoch().load(Ordering::SeqCst),
@@ -1544,7 +2100,12 @@ fn handle_tcp_client(state: Arc<SharedState>, mut stream: TcpStream) {
         .name(format!("cev-tcp-tx-{client_id}"))
         .spawn(move || {
             while let Ok(pkt) = rx.recv() {
-                if write_tcp_frame(&mut writer_stream, &pkt).is_err() {
+                let written = write_tcp_frame(&mut writer_stream, &pkt);
+                let _ = queued_bytes
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                        Some(v.saturating_sub(pkt.len()))
+                    });
+                if written.is_err() {
                     break;
                 }
             }
@@ -1635,6 +2196,7 @@ fn handle_tcp_client(state: Arc<SharedState>, mut stream: TcpStream) {
         }
     }
 
+    state.stop_video_stream();
     if let Ok(mut display) = state.remote_display.lock() {
         display.stop_video();
     }
@@ -1916,8 +2478,12 @@ mod tests {
             pairing_enrollment: Mutex::new(()),
             tcp_send_order: Mutex::new(()),
             remote_display: Mutex::new(crate::remote_display::RemoteDisplay::new()),
+        video_stream: Mutex::new(None),
+            active_view_wayland: Mutex::new(None),
             couch: Default::default(),
             lens: Default::default(),
+            registry_cache: Mutex::new(RegistryCache::default()),
+            touch_inject_us: AtomicU64::new(0),
             device_registry_path: std::env::temp_dir()
                 .join(format!(
                     "cev-pairing-{}",
@@ -2252,9 +2818,13 @@ mod tests {
             pairing_enrollment: Mutex::new(()),
             tcp_send_order: Mutex::new(()),
             remote_display: Mutex::new(crate::remote_display::RemoteDisplay::new()),
+        video_stream: Mutex::new(None),
+            active_view_wayland: Mutex::new(None),
             couch: Default::default(),
             lens: Default::default(),
             device_registry_path: registry_path.clone(),
+            registry_cache: Mutex::new(Default::default()),
+            touch_inject_us: AtomicU64::new(0),
         });
         state.open_pairing_window(60).unwrap();
         let device_key = state.qr_key().unwrap();
@@ -2442,8 +3012,12 @@ mod tests {
             pairing_enrollment: Mutex::new(()),
             tcp_send_order: Mutex::new(()),
             remote_display: Mutex::new(crate::remote_display::RemoteDisplay::new()),
+        video_stream: Mutex::new(None),
+            active_view_wayland: Mutex::new(None),
             couch: Default::default(),
             lens: Default::default(),
+            registry_cache: Mutex::new(RegistryCache::default()),
+            touch_inject_us: AtomicU64::new(0),
             device_registry_path: std::env::temp_dir()
                 .join(format!(
                     "cev-deny-{}",
@@ -2502,6 +3076,19 @@ mod tests {
     }
 
     #[test]
+    fn stream_profiles_scale_with_link() {
+        assert_eq!(stream_profile("high"), ("high", 120, 12_000));
+        assert_eq!(stream_profile("balanced"), ("balanced", 60, 5_000));
+        assert_eq!(stream_profile("low"), ("low", 30, 2_500));
+        // Unknown profile falls back to the LAN default.
+        assert_eq!(stream_profile("nope"), ("high", 120, 12_000));
+        // Backlog is capped to ~150 ms of video, with a 64 KB floor.
+        assert_eq!(video_backlog_limit(12_000), 225_000);
+        assert_eq!(video_backlog_limit(5_000), 93_750);
+        assert_eq!(video_backlog_limit(2_500), 65_536);
+    }
+
+    #[test]
     fn client_state_gates_broadcasts_and_resyncs() {
         let psk = [0x42u8; 32];
         let uinput = VirtualInput::new(1.0, 1.0, false).expect("uinput rw");
@@ -2525,8 +3112,12 @@ mod tests {
             pairing_enrollment: Mutex::new(()),
             tcp_send_order: Mutex::new(()),
             remote_display: Mutex::new(crate::remote_display::RemoteDisplay::new()),
+        video_stream: Mutex::new(None),
+            active_view_wayland: Mutex::new(None),
             couch: Default::default(),
             lens: Default::default(),
+            registry_cache: Mutex::new(RegistryCache::default()),
+            touch_inject_us: AtomicU64::new(0),
             device_registry_path: std::env::temp_dir()
                 .join(format!(
                     "cev-pairing-{}",
@@ -2542,6 +3133,7 @@ mod tests {
             sid,
             active: true,
             tx: tx.clone(),
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
             cipher: None,
             device_id: None,
 

@@ -262,13 +262,13 @@ private fun TrayPill(
 ) {
     Box(
         modifier
-            .height(36.dp)
-            .widthIn(min = 48.dp)
-            .clip(RoundedCornerShape(9.dp))
+            .height(28.dp)
+            .widthIn(min = 36.dp)
+            .clip(RoundedCornerShape(7.dp))
             .background(if (active) CeVColors.Amber else CeVColors.SurfaceElevated)
-            .border(1.dp, if (active) CeVColors.AmberGlow else CeVColors.Border, RoundedCornerShape(9.dp))
+            .border(1.dp, if (active) CeVColors.AmberGlow else CeVColors.Border, RoundedCornerShape(7.dp))
             .then(if (onClick != null) Modifier.clickable(enabled = enabled, onClick = onClick) else Modifier)
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 7.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -279,16 +279,16 @@ private fun TrayPill(
                 else -> CeVColors.TextPrimary
             },
             fontFamily = FontFamily.Monospace,
-            fontSize = 10.sp,
+            fontSize = 9.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
         )
     }
 }
 
-/** Couch / Lens pills rendered inside the Top Mode Bezel horizontal scroll tray. */
+/** Couch / scale / Lens pills rendered inside the Top Mode Bezel horizontal scroll tray. */
 @Composable
-internal fun CouchTrayPills(s: CouchState, connected: Boolean) {
+internal fun CouchTrayPills(s: CouchState, connected: Boolean, showLens: Boolean = true) {
     if (!connected) return
     val options = CouchState.scales.filter { it > s.desk }
     val modeLabel = when {
@@ -313,7 +313,7 @@ internal fun CouchTrayPills(s: CouchState, connected: Boolean) {
             s.target = options[(options.indexOf(s.target) + 1) % options.size]
         }
     }
-    if (s.hasLens) {
+    if (s.hasLens && showLens) {
         TrayPill("LENS", active = s.lens) {
             NativeCore.notifyUserActivity()
             if (s.lens) s.stopLens() else { s.error = null; s.lens = true }

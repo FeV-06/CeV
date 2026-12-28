@@ -1,5 +1,29 @@
 # Lessons Learned & Pitfalls
 
+## Remote display, input errors and idle lifecycle
+
+- **Rejected input must not clear the captured frame.** In the Android viewer, an error reply to an input command (move/click/scroll) was handled like a frame error and nulled the bitmap; the 100 ms `video-existing` poll restored it, producing a flash per event and rapid flicker while dragging the mini trackpad. Only actual frame errors may clear the bitmap; input errors update the status line only. Scope: `DisplayScreen.kt` / `DisplayFrames.receive`.
+- **Existing Wayland desktop was view-only because input was unimplemented, not by design.** Every `View::Existing(_)` input path returned `"existing Wayland desktop is view-only"`, which both broke cursor motion and triggered the flicker above on each click. Reuse `remote_pointer::Pointer` (`zwlr_virtual_pointer_manager_v1`) against the physical session's `wayland-1` socket and `wtype` with the session env. Check `loginctl show-session <id> -p Type` and `WAYLAND_DISPLAY` before assuming X11.
+- **Passive viewing is not idleness.** The foreground idle-disconnect monitor only checked `isConnected`/`isForeground`/`idleDisconnectSecs`, so it tore down an active desktop session 30 s after the last touch — while the user was just watching. Pause the timer while a display session is active, and give the DISPLAY tab the adaptive high-refresh path too.
+- **Aspect-ratio layout must degrade, not squeeze.** Side rails only fit when the desktop frame is pillarboxed with enough rail width; compute placement from live `BoxWithConstraints` (rails >= ~92 dp, bottom band >= ~210 dp, else floating) and expose a manual Auto/Rails/Float switcher for panels whose aspect is close to the desktop's.
+
+## Screen-tab Option C overlay & text-field auto-zoom (2026-12-25)
+
+- **A repeated Wayland `im_v2` `activate` without `deactivate` is a field jump, not a no-op.** The host watcher previously notified only on `!was_active`, so jumping straight between two text fields never reached the phone. Call `on_focus(true)` on **every** `activate`, and key the Android zoom effect on an incrementing serial (`DisplayFrames.textFocusSerial`), not the boolean `textFocus` — otherwise the effect never re-runs while focus stays true.
+- **Zoom/unzoom must follow the IME inset, not just the focus flag.** `imeOpen = imeVisible && imePx > 1f`; closing the live bar or dismissing Gboard fires no host event, so derive unzoom from the inset. Sample the inset through a `SideEffect` ref and wait for it to settle (bounded loop, ≤900 ms) before computing the zoom target — keying the animation on the raw inset restarts it on every animation frame.
+- **Re-tapping an already-focused field emits no host event.** When `textFocus && !autoZoomed && !imeOpen`, open the live IME optimistically (`optimisticIme = true` + `onToggleIme()`), or bump `imeShowTick` so `SystemImeBridgeBar`'s `LaunchedEffect(autoFocus, showTick)` re-requests focus and shows the keyboard; clear `optimisticIme` and close the IME if the host later reports `text_focus active=false`.
+- **Terminals hold a text-input active.** `foot` (and likely other terminals) triggers `text_focus` and auto-zooms whenever the Screen tab is in landscape with the live IME open. A host-side app-id filter was noted as optional future work, not implemented.
+- **Existing-mode live verification can be blocked by the host, not the code.** When every DRM output is `disconnected`, `niri msg outputs` is empty and `grim` fails with `no wl_output`; check `niri msg outputs` / `grim` before blaming the Android viewer.
+- **Orientation during adb verification:** `settings put system user_rotation` is overridden when the app's `requestedOrientation` is locked by `settings.orientationMode`. Tap the in-app Rotate pill (cycle `P → L → auto`) or set the app setting; restore `accelerometer_rotation=1`, `user_rotation=0` afterwards.
+- **`adb` is not on PATH on this host:** use `~/Android/Sdk/platform-tools/adb`; USB device serial is `38441a54` (Redmi Note 9 Pro Max, Tailscale adb at `100.91.156.92:5555`). Tap coordinates on Compose overlays should come from `uiautomator dump` bounds (pipe through `tr '>' '>\n'`), and landscape screencaps are 2400×1080.
+
+## Focus / typing viewport (2026-12-26)
+
+- **Optimistic re-open on an arbitrary tap caused background-tap false activation.** Remove the "tap the frame while focused → reopen IME + zoom" shortcut; record a tap candidate with `SystemClock.elapsedRealtime()` and only use it if a real host `text_focus active=true` arrives within 1500 ms (`TypingViewport.tap`/`focus`).
+- **Never transmit field text for clear detection.** `surrounding_text` is parsed by string length only (`payload[4..]`), copied/logged/sent nowhere; `hint & 0xc0` or `purpose == 8|9` marks sensitive fields and suppresses content state. Absent updates are unknown, not empty; a focus change resets known content.
+- **Post-Enter clear needs a narrow, armed window.** Only an unmodified Enter while content was non-empty arms clear; any edit, new focus, disconnect or timeout disarms. A confirmed nonempty→empty within 2500 ms restores the saved viewport but keeps the keyboard open; multiline Enter must not unzoom unless clear is confirmed. Restore the exact saved `(scale, panX, panY)` snapshot, not a recomputed view.
+- **Batch `zwp_input_method_v2` state on `done`.** activate/deactivate/surrounding_text/content_type arrive as a commit group; applying them per-event produces stale empty/focus values and noisy events. `TextBatch` in `input_watch.rs` commits on op 5 (`done`).
+
 ## Bugs Diagnosed & Fixed
 
 1. **Mouse randomly froze while clicks/keys worked, then "fixed itself":**
@@ -66,6 +90,11 @@
     - *Root cause:* Drawing displaced amber dots on top of a pre-rendered static `dotGridBitmap` left the original unmoved dots visible behind them.
     - *Fix:* Precompute `gridX`/`gridY` `FloatArray`s in `onSizeChanged` and draw each dot once in `onDraw` with combined 3-wave ocean swell + `112dp`/`11.5dp` inward magnetic pull (zero `onDraw` allocations, `33ms` foreground-only idle loop, `0` redraws when backgrounded/idle/covered).
 
+17. **Fast/composing Android IME typing dropped characters on slower phones:**
+    - *Root cause:* `SystemImeBridgeBar` reset `fieldValue = TextFieldValue(" ", TextRange(1))` on every `onValueChange`. On a slower device fast or composing IME updates arrived before recomposition, so the reset raced the IME and characters were dropped or duplicated; a faster phone hid the race.
+    - *Fix:* Keep the IME buffer as `next` and diff against the previous `fieldValue.text` (common prefix): send backspaces for deletions and `dispatchLiveText(suffix)` for appended text, re-seeding the `" "` sentinel only when the buffer goes empty. A custom `AndroidView`/`InputConnection` replacement is overkill and was rejected.
+    - *Pattern:* Fix IME races with a minimal diff-based dispatch; verify on the slow device, not only the fast one.
+
 ## Platform & Toolchain Quirks
 
 - **HyperOS / MIUI 3-finger vertical override:** `MiuiThreeGestureListener` in `system_server` steals simultaneous 3-finger vertical swipes (`ACTION_CANCEL`). Unprivileged apps cannot disable it; users must disable "Slide 3 fingers down to take a screenshot" in HyperOS settings or use CeV's `NIRI` 1F swipe mode.
@@ -85,3 +114,10 @@
   - Clean Hyprland/Caelestia sessions may not import `WAYLAND_DISPLAY` into `systemd --user`; `cevd setup` runs `systemctl --user import-environment` and `cevd` injects `detect_wayland_display()` when spawning `wl-paste`/`wl-copy`/`wtype`/`sh -c`.
   - `.cargo/config.toml` must not hardcode `/home/fev/Android/Sdk/...`; `scripts/build-rust-android.sh` auto-detects `$ANDROID_HOME` and NDK dynamically.
 - **Hermes project-local skills:** `skill_manage` writes to `~/.hermes/skills/`, not `<project>/.hermes/skills/`; project-local skills require `.git` + `skills.trusted_project_dirs` in `~/.hermes/config.yaml` for `/skill-name` auto-discovery.
+
+## Input latency still high after priority lanes → mobile-aware stream (2026-12-27)
+- **Evidence (live, 13:45–13:48 IST):** phone `poco-x7-pro` connected over **mobile data** (Jio IPv6 endpoint only), Tailscale `Relay = bom`, `tailscale ping` 86–163 ms with heavy jitter; `cevd` was already the new binary (restarted 13:18, PID 205090) and the virtual touchscreen was present (`event18`), so the touch path itself was not the bottleneck. Video stream runs 120 fps / 12 Mbps with `VIDEO_BACKLOG_LIMIT = 1_500_000` and drop-until-keyframe; JPEG fallback polls every 100 ms hex-encoded. A 1.5 MB backlog at relay throughput alone is hundreds of ms of stale frames queued ahead of any input.
+- **Lesson:** measure the transport before optimising the code path. A jittery relay + deep video backlog dominates input perceived latency; a phone on cellular is not a valid test of touch-path tuning.
+- **Implemented 13:54 (Option B + instrumentation):** phone picks `high`/`balanced`/`low` from `ConnectivityManager` transports ignoring the Tailscale VPN; backlog limit scales with bitrate (~150 ms) and the pump jumps to the newest keyframe; NVENC GOP is `fps/4`; JPEG fallback backs off (100/250/500 ms → 1 s on error); host exposes `cev.display.stats` (`inject_us`, queued, active, fps, bitrate) shown as `InjectBadge`.
+- **Lesson:** a fixed 120 fps/12 Mbps stream on an 86–163 ms relay with a 1.5 MB backlog guarantees stale video ahead of input; derive fps/bitrate from the phone's transport and make the backlog latest-wins, and measure host inject time separately from network RTT.
+- **Still open:** on-device latency check; hop timestamps for touch down/send/receive/uinput not yet implemented.

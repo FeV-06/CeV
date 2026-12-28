@@ -121,8 +121,27 @@ impl Pointer {
         self.pointer.frame();
         self.connection.flush().map_err(|e| e.to_string())
     }
+    pub fn right_click_at(&self, x: u32, y: u32) -> Result<(), String> {
+        self.pointer
+            .motion_absolute(0, x.min(65535), y.min(65535), 65535, 65535);
+        self.pointer.frame();
+        self.pointer
+            .button(0, 273, wl_pointer::ButtonState::Pressed);
+        self.pointer.frame();
+        self.pointer
+            .button(0, 273, wl_pointer::ButtonState::Released);
+        self.pointer.frame();
+        self.connection.flush().map_err(|e| e.to_string())
+    }
     pub fn motion(&self, dx: f64, dy: f64) -> Result<(), String> {
         self.pointer.motion(0, dx, dy);
+        self.pointer.frame();
+        self.connection.flush().map_err(|e| e.to_string())
+    }
+    /// Move the virtual pointer to absolute normalized coordinates without clicking.
+    pub fn motion_absolute(&self, x: u32, y: u32) -> Result<(), String> {
+        self.pointer
+            .motion_absolute(0, x.min(65535), y.min(65535), 65535, 65535);
         self.pointer.frame();
         self.connection.flush().map_err(|e| e.to_string())
     }

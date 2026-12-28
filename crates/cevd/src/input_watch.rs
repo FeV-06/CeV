@@ -199,14 +199,69 @@ fn find_wayland_socket() -> Option<PathBuf> {
     None
 }
 
+#[derive(Default)]
+struct TextBatch {
+    focus: Option<bool>,
+    empty: Option<bool>,
+    active: bool,
+    last_empty: Option<bool>,
+    sensitive: bool,
+    pending_sensitive: Option<bool>,
+}
+
+impl TextBatch {
+    fn event(&mut self, op: u16, payload: &[u8]) -> Option<(Option<bool>, Option<bool>)> {
+        match op {
+            0 => { self.focus = Some(true); self.empty = None; self.pending_sensitive = Some(false); }
+            1 => { self.focus = Some(false); self.empty = None; self.pending_sensitive = Some(false); }
+            2 => {
+                // Inspect the string length only. Never copy, log or transmit text.
+                self.empty = if payload.len() >= 4 {
+                    let n = u32::from_le_bytes(payload[..4].try_into().ok()?) as usize;
+                    let padded = n.checked_add(3).map(|v| v & !3);
+                    if n == 0 || padded.is_none_or(|p| p > payload.len() - 4) || payload.get(4 + n - 1) != Some(&0) {
+                        None
+                    } else { Some(n == 1) }
+                } else { None };
+            }
+            4 if payload.len() >= 8 => {
+                let hint = u32::from_le_bytes(payload[..4].try_into().unwrap());
+                let purpose = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+                self.pending_sensitive = Some(hint & 0xc0 != 0 || purpose == 8 || purpose == 9);
+            }
+            5 => {
+                let focus = self.focus.take();
+                if let Some(value) = focus {
+                    self.active = value;
+                    self.last_empty = None;
+                }
+                if let Some(sensitive) = self.pending_sensitive.take() {
+                    self.sensitive = sensitive;
+                    if sensitive { self.last_empty = None; }
+                }
+                let empty = self.empty.take().filter(|_| self.active && !self.sensitive);
+                let changed = empty.filter(|v| Some(*v) != self.last_empty);
+                if let Some(value) = empty { self.last_empty = Some(value); }
+                if focus.is_some() || changed.is_some() { return Some((focus, changed)); }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
 enum ImWatchExit {
     Disconnected,
     Unavailable,
+    TargetChanged,
 }
 
 fn run_wayland_im_session(
     sock_path: &PathBuf,
+    keep: &dyn Fn() -> bool,
     on_desync: &Arc<dyn Fn(&str) + Send + Sync>,
+    on_focus: &Arc<dyn Fn(bool) + Send + Sync>,
+    on_empty: &Arc<dyn Fn(bool) + Send + Sync>,
 ) -> ImWatchExit {
     let Ok(mut stream) = UnixStream::connect(sock_path) else {
         return ImWatchExit::Disconnected;
@@ -227,12 +282,16 @@ fn run_wayland_im_session(
     let mut im_mgr_global: Option<(u32, u32)> = None;
     let mut im_id: Option<u32> = None;
     let mut initialized = false;
+    let mut text_batch = TextBatch::default();
     let mut was_active = false;
     let mut saw_deactivate = false;
     let mut pending_box_switch = false;
     let mut last_emit = Instant::now() - Duration::from_secs(10);
 
     loop {
+        if !keep() {
+            return ImWatchExit::TargetChanged;
+        }
         match stream.read(&mut tmp) {
             Ok(0) => return ImWatchExit::Disconnected,
             Ok(n) => buf.extend_from_slice(&tmp[..n]),
@@ -301,16 +360,22 @@ fn run_wayland_im_session(
                     return ImWatchExit::Disconnected;
                 }
             } else if Some(obj) == im_id {
+                if let Some((focus, empty)) = text_batch.event(op, payload) {
+                    if let Some(active) = focus { on_focus(active); }
+                    if let Some(empty) = empty { on_empty(empty); }
+                }
                 match op {
                     0 => {
-                        // activate
+                        // activate: a text input gained focus. A repeated activate
+                        // without a deactivate means focus jumped straight to another
+                        // text field; notify again so the phone re-anchors its zoom.
                         if initialized && (!was_active || saw_deactivate) {
                             pending_box_switch = true;
                         }
                         was_active = true;
                     }
                     1 => {
-                        // deactivate
+                        // deactivate: text input lost focus
                         was_active = false;
                         saw_deactivate = true;
                     }
@@ -345,18 +410,79 @@ fn run_wayland_im_session(
     }
 }
 
-pub fn spawn_wayland_im_watcher(on_desync: Arc<dyn Fn(&str) + Send + Sync>) {
+#[cfg(test)]
+mod text_batch_tests {
+    use super::*;
+    #[test]
+    fn committed_focus_and_empty_transitions() {
+        let mut b = TextBatch::default();
+        assert_eq!(b.event(0, &[]), None);
+        b.event(2, &wl_pack_str("hello"));
+        assert_eq!(b.event(5, &[]), Some((Some(true), Some(false))));
+        b.event(2, &wl_pack_str("world"));
+        assert_eq!(b.event(5, &[]), None);
+        b.event(2, &wl_pack_str(""));
+        assert_eq!(b.event(5, &[]), Some((None, Some(true))));
+        b.event(1, &[]);
+        assert_eq!(b.event(5, &[]), Some((Some(false), None)));
+        b.event(0, &[]);
+        assert_eq!(b.event(5, &[]), Some((Some(true), None)));
+        b.event(2, &[0xff, 0xff, 0xff, 0xff]);
+        assert_eq!(b.event(5, &[]), None);
+        let mut sensitive = Vec::new();
+        sensitive.extend_from_slice(&0x80u32.to_le_bytes());
+        sensitive.extend_from_slice(&8u32.to_le_bytes());
+        b.event(4, &sensitive);
+        b.event(2, &wl_pack_str("secret"));
+        assert_eq!(b.event(5, &[]), None);
+        b.event(2, &wl_pack_str(""));
+        assert_eq!(b.event(5, &[]), None);
+    }
+}
+
+pub fn spawn_wayland_im_watcher(
+    target: Arc<dyn Fn() -> Option<(PathBuf, String)> + Send + Sync>,
+    on_desync: Arc<dyn Fn(&str) + Send + Sync>,
+    on_focus: Arc<dyn Fn(bool) + Send + Sync>,
+    on_empty: Arc<dyn Fn(bool) + Send + Sync>,
+) {
     std::thread::Builder::new()
         .name("cev-wl-im-watch".into())
         .spawn(move || {
             loop {
-                let Some(sock_path) = find_wayland_socket() else {
+                let resolved = target().or_else(|| {
+                    find_wayland_socket().map(|p| {
+                        let token = format!("physical:{}", p.display());
+                        (p, token)
+                    })
+                });
+                let Some((sock_path, token)) = resolved else {
                     std::thread::sleep(Duration::from_secs(2));
                     continue;
                 };
-                match run_wayland_im_session(&sock_path, &on_desync) {
-                    ImWatchExit::Disconnected => std::thread::sleep(Duration::from_secs(1)),
-                    ImWatchExit::Unavailable => std::thread::sleep(Duration::from_secs(10)),
+                let target_ref = target.clone();
+                let want = token.clone();
+                let keep = move || {
+                    let next = target_ref().or_else(|| {
+                        find_wayland_socket().map(|p| {
+                            let token = format!("physical:{}", p.display());
+                            (p, token)
+                        })
+                    });
+                    next.map(|(_, t)| t == want).unwrap_or(false)
+                };
+                match run_wayland_im_session(&sock_path, &keep, &on_desync, &on_focus, &on_empty) {
+                    ImWatchExit::Disconnected => {
+                        on_focus(false);
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                    ImWatchExit::Unavailable => {
+                        on_focus(false);
+                        std::thread::sleep(Duration::from_secs(10));
+                    }
+                    ImWatchExit::TargetChanged => {
+                        on_focus(false);
+                    }
                 }
             }
         })

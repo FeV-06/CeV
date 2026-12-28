@@ -164,6 +164,10 @@ impl Desktop {
         let (w, h) = self.size()?;
         Ok(normalized(nx, ny, w, h))
     }
+    pub fn move_to(&self, nx: u32, ny: u32) -> Result<(), String> {
+        let (x, y) = self.point(nx, ny)?;
+        self.warp(x, y)
+    }
     pub fn click(&self, nx: u32, ny: u32) -> Result<(), String> {
         let (x, y) = self.point(nx, ny)?;
         self.warp(x, y)?;
@@ -175,6 +179,12 @@ impl Desktop {
         self.button(1, false)
     }
     pub fn right_click(&self) -> Result<(), String> {
+        self.button(3, true)?;
+        self.button(3, false)
+    }
+    pub fn right_click_at(&self, nx: u32, ny: u32) -> Result<(), String> {
+        let (x, y) = self.point(nx, ny)?;
+        self.warp(x, y)?;
         self.button(3, true)?;
         self.button(3, false)
     }

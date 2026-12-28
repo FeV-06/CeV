@@ -36,6 +36,7 @@ object NativeCore {
     external fun nativeDiscover(timeoutMs: Int, extraBroadcasts: String): String
     external fun nativePairWithPin(host: String, port: Int, pin: String): String
     external fun nativePollEvent(timeoutMs: Int): String?
+    external fun nativePollVideo(timeoutMs: Int): ByteArray?
 
     external fun nativeSendMouseDelta(dxQ4: Int, dyQ4: Int)
     external fun nativeSendScroll(dxHi: Int, dyHi: Int)
@@ -52,6 +53,7 @@ object NativeCore {
     external fun nativePullText()
     external fun nativeSendClientState(active: Boolean)
     external fun nativeSendPinchZoom(deltaHi: Int, phase: Int)
+    external fun nativeSendTouch(phase: Int, slot: Int, x: Int, y: Int)
     external fun nativeProbeTcp()
     external fun nativeReleaseAll()
     external fun nativePing()
@@ -124,6 +126,51 @@ object NativeCore {
     fun sendPinchZoom(deltaHi: Int, phase: Int) {
         notifyUserActivity()
         nativeSendPinchZoom(deltaHi, phase)
+    }
+
+    // Dedicated touch sender: moves are coalesced per slot (latest position wins), while
+    // down/up/cancel stay ordered. Keeps JNI + socket work off the Compose/UI thread.
+    private val touchLock = Any()
+    private val touchPending = LongArray(10) { -1L }
+    private var touchDrainQueued = false
+    private val touchHandler by lazy {
+        val t = android.os.HandlerThread("cev-touch", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        t.start()
+        android.os.Handler(t.looper)
+    }
+    private val touchDrain = Runnable {
+        val moves = ArrayList<Long>(10)
+        synchronized(touchLock) {
+            touchDrainQueued = false
+            for (slot in 0 until 10) {
+                val packed = touchPending[slot]
+                if (packed >= 0L) {
+                    touchPending[slot] = -1L
+                    moves.add((slot.toLong() shl 40) or packed)
+                }
+            }
+        }
+        for (m in moves) {
+            val slot = (m ushr 40).toInt()
+            val packed = m and 0xFFFFFFFFFFL
+            nativeSendTouch(1, slot, ((packed ushr 32) and 0xFFFF).toInt(), (packed and 0xFFFF).toInt())
+        }
+    }
+
+    fun sendTouch(phase: Int, slot: Int, x: Int, y: Int) {
+        notifyUserActivity()
+        if (phase == 1) {
+            synchronized(touchLock) {
+                touchPending[slot.coerceIn(0, 9)] =
+                    (x.coerceIn(0, 65535).toLong() shl 32) or y.coerceIn(0, 65535).toLong()
+                if (!touchDrainQueued) {
+                    touchDrainQueued = true
+                    touchHandler.post(touchDrain)
+                }
+            }
+        } else {
+            touchHandler.post { nativeSendTouch(phase, slot, x, y) }
+        }
     }
 }
 

@@ -258,7 +258,8 @@ private fun CeVRoot(activity: MainActivity) {
     LaunchedEffect(showConnectSheet) { if (showConnectSheet) displayFullscreen = false }
     BackHandler(enabled = displayFullscreen) { displayFullscreen = false }
     val couch = remember(connectedHostId) { com.fev.cev.ui.screens.CouchState(scope) }
-    val showCouch = isConnected && isForeground && !showConnectSheet && activeTab == CeVTab.TRACKPAD
+    val showCouch = isConnected && isForeground && !showConnectSheet &&
+        (activeTab == CeVTab.TRACKPAD || activeTab == CeVTab.DISPLAY)
     DisposableEffect(couch, showCouch) {
         if (showCouch) couch.attach()
         onDispose { couch.detach() }
@@ -602,7 +603,10 @@ private fun CeVRoot(activity: MainActivity) {
         while (isActive && (isForeground || isConnected)) {
             val raw = withContext(Dispatchers.IO) { NativeCore.nativePollEvent(15_000) }
             if (raw != null) {
-                val obj = runCatching { cevJson.parseToJsonElement(raw).jsonObject }.getOrNull()
+                // Parse off the main thread: display_frame chunks are ~32k chars each.
+                val obj = withContext(Dispatchers.Default) {
+                    runCatching { cevJson.parseToJsonElement(raw).jsonObject }.getOrNull()
+                }
                 when (obj?.get("type")?.jsonPrimitive?.content) {
                     "connected" -> {
                         isConnected = true
@@ -958,6 +962,10 @@ private fun CeVRoot(activity: MainActivity) {
                             isForeground = isForeground && !showConnectSheet,
                             isConnected = isConnected,
                             idleDisconnected = idleDisconnected,
+                            couch = couch,
+                            compositorLabel = telemetry.niriSnapshot.compositorLabel,
+                            isHyprland = telemetry.niriSnapshot.isHyprland,
+                            workspaces = telemetry.niriSnapshot.workspaces,
                         )
                         CeVTab.TRACKPAD -> TrackpadScreen(
                             couch = couch,

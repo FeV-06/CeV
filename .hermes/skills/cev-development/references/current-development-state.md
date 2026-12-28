@@ -1,5 +1,35 @@
 # Current Development State
 
+## Completed & Verified on Host (2026-12-26 → 2026-12-27)
+
+- **Hardware H.264 stream (2026-12-26):** `Frame::VideoChunk` (`0x19`), `video_stream.rs` (wl_shm wlr-screencopy → NVENC), `server.rs` stream pump with backlog backpressure, `cev-core` reassembly + `nativePollVideo`, `VideoStream.kt` MediaCodec → `TextureView`, `DisplayScreen` switch with JPEG fallback. Live host test on `wayland-1` 2560x1440: 111.8 fps, 6 keyframes in 3 s, captured Annex-B decodes with ffmpeg. Phone-side decode unverified at that build.
+- **Overlay islands + live-IME chrome (2026-12-26):** separate HUD islands, compact 28–30 dp buttons, IME-only chrome while the live IME is open, `showIme()` fullscreen soft-keyboard helper.
+- **Focus / typing viewport (2026-12-26):** host `TextBatch` + `text_focus`/`text_empty` (length-only, sensitive suppression), Android `TypingViewport.kt` + `typingTarget`, tap candidate 1500 ms, post-Enter clear 2500 ms only for unmodified Enter, snapshot save/restore. Rust 36 passed / 6 ignored; `testDebugUnitTest`, `assembleRelease`, `:app:lintVitalRelease` passed.
+- **Touchscreen / tablet mode (2026-12-27 12:06):** `touch.rs` uinput multitouch, raw multitouch forwarding, TOUCH/PAD toggle, landscape pad panel + far-right `EdgeScrollRail`.
+- **Priority lanes (2026-12-27 12:36):** binary `Frame::Touch` (`0x1A`), cached device authorization, `cev-core` touch sender thread + coalescing, `HandlerThread("cev-touch")`, off-main decode/parse. Rust 2 + 6 + 30 passed / 6 ignored.
+- **Mobile-aware stream + instrumentation (2026-12-27 13:54):** stream profiles (high/balanced/low) chosen by phone transport, latest-wins backlog (~150 ms, newest-keyframe jump, GOP fps/4), `cev.display.stats` + `InjectBadge`, JPEG fallback backoff. Rust 2 + 6 + 37 (31 passed, 6 ignored); `build-all.sh` succeeded → `dist/cevd` 2.86 MB, `dist/CeV-0.3.0.apk` 2.80 MB, copied to `~/cev-apk/` and served at https://cev.fev06.xyz/CeV-0.3.0.apk (HTTP 200).
+- **Live state (2026-12-27 17:14 IST):** `cevd.service` PID 293672 started 13:56:20 runs `target/release/cevd` matching `dist/cevd` (13:54 build). Client `Xiaomi 2412DPC0AI` connected 13:57 and 16:10 over Tailscale `100.91.156.92`, disconnected 16:13. No adb device attached.
+
+## Completed & Verified on Host (2026-12-25)
+
+- **Screen tab landscape Option C overlay HUD + text-field auto-zoom (follow-up round):**
+  - **Host (`crates/cevd`):**
+    - `input_watch.rs` (`run_wayland_im_session`, op 0 `activate`): now calls `on_focus(true)` on **every** `activate`, not only when `!was_active` — a repeated `activate` without `deactivate` is a focus jump to another text field and must re-notify Android (`{"kind":"text_focus","active":true}`).
+    - `niri_ipc.rs` (`map_named_action`): added `focus-workspace` → `NiriActionId::FocusWorkspaceIndex` and `focus-workspace-name` → `FocusWorkspaceName`.
+    - `remote_display.rs`: `action(name)` splits `name:arg` on `:` and passes the arg to `map_named_action` (still Remote-only); new `pub fn workspaces(&mut self)` queries the nested niri socket (`Request::Workspaces`) and returns `{id, idx, name, output, is_active, is_focused, is_urgent}`.
+    - `server.rs` (`handle_display_request`): new `cev.display.workspaces` under the same `permitted` + `authorize_owner` gate, replies `{"kind":"display_workspaces","workspaces":[...]}` or `{"kind":"display_workspaces","error":...}`. Earlier same-day work added `cev.display.rclick:x,y`, `cev.display.zoom:<steps>`, and per-view Wayland `text_focus` TextSync.
+  - **Android (`android/app/src/main/java/com/fev/cev/`):**
+    - `ui/screens/DisplayScreen.kt`: `DisplayFrames` gained `textFocusSerial` (incremented on every `text_focus active=true`), `remoteWorkspaces`, `reset()` clears both, `receive` parses `display_workspaces`. Landscape `DesktopViewer`: full-bleed `LiveFrame` + translucent auto-dim overlay (`TrackpadScreen(overlay = true, …)`); TAP-only (TRACK removed); LENS + compositor + `1F SCR` pills hidden in overlay; `WorkspaceChip` row in the scrollable top HUD (34dp; focused amber, active amber-subtle, urgent offline border); click → remote `cev.display.action:focus-workspace:<idx>`, existing `NativeCore.sendNiriAction(FOCUS_WORKSPACE_INDEX/NAME)`; remote workspace poll `cev.display.workspaces` every 1200 ms while remote+connected; `LaunchedEffect(mode)` clears `remoteWorkspaces`. Auto-zoom: `wantAutoZoom = landscape && textFocus && imeOpen` (`imeOpen = imeVisible && imePx > 1f`, `imePx` from `SideEffect`), waits up to 900 ms for the IME inset to settle then animates 2.0× anchored at `lastTap` (y = 45% of visible area), unzooms when `imeOpen` goes false; keyed on `textFocusSerial` so field jumps re-anchor. Re-tap of a still-focused field when `!autoZoomed && !imeOpen` sets `optimisticIme = true` and toggles the IME, or bumps `imeShowTick`; `optimisticIme` is cleared and the IME closed if the host reports `active=false`.
+    - `ui/screens/TrackpadScreen.kt`: `trackActive` param, overlay `TouchCanvas`/telemetry, and overlay `LensPreview` removed; `imeShowTick` threaded to `SystemImeBridgeBar`; `if (!overlay)` around NIRI/HYPR + `1F SCR` pills; `CouchTrayPills(showLens = !overlay)`.
+    - `ui/screens/CouchControls.kt`: `CouchTrayPills(s, connected, showLens: Boolean = true)`.
+    - `ui/components/StickyModBar.kt`: `SystemImeBridgeBar(..., showTick: Int = 0)`; `LaunchedEffect(autoFocus, showTick)` re-requests focus + shows keyboard.
+    - `MainActivity.kt`: passes `workspaces = telemetry.niriSnapshot.workspaces` to `DisplayScreen`.
+  - **Verification (2026-12-25):**
+    - `cargo test --workspace --quiet`: 1 + 6 + 25 passed, 5 ignored. `./gradlew :app:compileReleaseKotlin --no-daemon -q`: clean. `./scripts/build-all.sh` at 07:33 → `dist/cevd` + `dist/CeV-0.3.0.apk`; `adb -s 38441a54 install -r` Success (0.3.0, 07:33:42); `cevd` restarted by user 07:34 on the new binary.
+    - **Live Remote-mode verification** (USB device 38441a54, nested niri on headless weston, socket `niri.wayland-2.<pid>.sock`): HUD REMOTE/fps/workspace chips/zoom/INTERACT/HIDE/END/EXIT, no TAP/TRACK, no LENS/NIRI/1F SCR; chip 2 switched nested workspace 1→2 and chip 1 back (confirmed with `niri msg workspaces` on nested socket); foot text-input triggered live IME + 2.0× zoom; tapping `zenity --entry` re-anchored zoom; keyboard toggle unzoomed to 1×; re-tap re-opened IME + 2.0×; END ended session, EXIT left fullscreen; no logcat/journal errors; phone restored (portrait, orientation `P`, keyboard dismissed).
+    - **Existing mode NOT verified:** all host DRM outputs reported `disconnected`, `niri msg outputs` empty, `grim` → `no wl_output` — capture stops immediately (environment, not code).
+  - **Plan:** `/home/fev/GitRepos/CeV/.hermes/plans/2026-12-25_screen-overlay-option-c.md` (has full user decisions + verification log).
+
 ## Completed & Verified on Host (2026-11-29)
 
 - **Android Shell, Top HUD, Navigation & `ConnectSheet` UI/UX Refinement:**
@@ -84,13 +114,9 @@
 
 ## Pending User-Side Actions & Live Hardware Verification
 
-1. **Install updated `CeV-0.2.0.apk` on phone** (built locally with Shell/HUD/`ConnectSheet` + Hardware Trackpad Instrument UI/UX; GitHub Release `v0.2.0` still holds the pre-Hyprland APK until a new release is cut): `adb install -r /home/fev/GitRepos/CeV/dist/CeV-0.2.0.apk`.
-2. **Live hardware verification:**
-   - Confirm centered `Hz` / `DRAG` badge alignment, idle ocean-wave dot grid, inward magnetic finger pull, multi-finger reticles, and dynamic right-edge magnetic scroll rail on `TrackpadScreen`.
-   - Confirm `QrScannerSheet` releases CameraX cleanly (`0` `camera:bg` drain in `adb shell dumpsys batterystats com.fev.cev`).
-   - Confirm symmetric left/right-hand 2-finger pinch-to-zoom and 2F scroll disambiguation on `TrackpadScreen`.
-   - Confirm `cevd setup`, camera QR scan, and 4-step onboarding flow end-to-end.
-   - Decide next Android UI/UX pass (`KeyboardScreen` and/or `NiriDeckScreen`).
+1. **Phone-side checks for the 13:54 build:** install `dist/CeV-0.3.0.apk` on the phone when adb is attached (user-run or standing USB `38441a54` permission) and verify: hardware H.264 decode + end-to-end stream on Existing mode, touch multitouch latency over Wi-Fi vs mobile, TOUCH/PAD layout + `EdgeScrollRail`, typing viewport focus/clear and post-Enter restore, live-IME chrome/islands.
+2. **Still open:** multi-monitor touch output mapping / Hyprland `input:touchdevice:output` binding, X11 auto-zoom, lock-screen unlock, hibernate/phone acceptance, and a commit/push of the uncommitted 2026-12-18..27 work (no push without explicit user direction).
+3. **Legacy 0.2.0 items** (Shell/HUD/`ConnectSheet`, QR onboarding, `cevd setup`) were verified on 2026-11-29 and are superseded by 0.3.0; the GitHub Release `v0.2.0` still holds the pre-Hyprland APK until a new release/tag is cut.
 
 ## Known External / OS Limitations
 

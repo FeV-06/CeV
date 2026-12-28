@@ -13,7 +13,7 @@ use cev_proto::crypto::{
 };
 use cev_proto::keycode::android_keycode_to_evdev;
 use cev_proto::niri::NiriActionId;
-use cev_proto::wire::{DISCOVERY_MAGIC, Frame, MediaCmd, MouseButton};
+use cev_proto::wire::{DISCOVERY_MAGIC, Frame, MediaCmd, MouseButton, VIDEO_CHUNK_MAX, VIDEO_CODEC_H264};
 use cev_proto::{DISCOVERY_PORT, MAX_PACKET_SIZE, PROTO_VERSION};
 use jni::EnvUnowned;
 use jni::errors::ThrowRuntimeExAndDefault;
@@ -90,6 +90,7 @@ enum OwnedFrame {
     PullText,
     MoveCursor { delta: i32 },
     PinchZoom { delta_hi: i32, phase: u8 },
+    Touch { phase: u8, slot: u8, x: u16, y: u16 },
 }
 
 impl OwnedFrame {
@@ -151,6 +152,17 @@ impl OwnedFrame {
             OwnedFrame::PinchZoom { delta_hi, phase } => Frame::PinchZoom {
                 delta_hi: (*delta_hi).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                 phase: *phase,
+            },
+            OwnedFrame::Touch {
+                phase,
+                slot,
+                x,
+                y,
+            } => Frame::Touch {
+                phase: *phase,
+                slot: *slot,
+                x: *x,
+                y: *y,
             },
         }
     }
@@ -278,11 +290,111 @@ struct ClientSession {
     pending_sx_hi: AtomicI32,
     pending_sy_hi: AtomicI32,
     motion_thread: OnceLock<std::thread::Thread>,
+    pending_touch: Mutex<VecDeque<TouchEvent>>,
+    touch_thread: OnceLock<std::thread::Thread>,
 }
+
+#[derive(Clone, Copy)]
+struct TouchEvent {
+    phase: u8,
+    slot: u8,
+    x: u16,
+    y: u16,
+}
+
+const TOUCH_QUEUE_MAX: usize = 64;
 
 static SESSION: OnceLock<RwLock<Option<Arc<ClientSession>>>> = OnceLock::new();
 static EVENT_CHANNEL: OnceLock<(mpsc::Sender<String>, Mutex<mpsc::Receiver<String>>)> =
     OnceLock::new();
+static VIDEO_CHANNEL: OnceLock<(mpsc::SyncSender<VideoFrame>, Mutex<mpsc::Receiver<VideoFrame>>)> =
+    OnceLock::new();
+static VIDEO_ASSEMBLER: OnceLock<Mutex<Option<VideoAssembler>>> = OnceLock::new();
+
+struct VideoFrame {
+    seq: u32,
+    flags: u8,
+    codec: u8,
+    data: Vec<u8>,
+}
+
+struct VideoAssembler {
+    seq: u32,
+    flags: u8,
+    codec: u8,
+    chunk_count: u16,
+    parts: Vec<Option<Vec<u8>>>,
+    received: usize,
+}
+
+impl VideoAssembler {
+    fn new(seq: u32, flags: u8, codec: u8, chunk_count: u16) -> Self {
+        Self {
+            seq,
+            flags,
+            codec,
+            chunk_count,
+            parts: vec![None; chunk_count as usize],
+            received: 0,
+        }
+    }
+
+    fn push(&mut self, chunk_index: u16, payload: &[u8]) {
+        if let Some(slot) = self.parts.get_mut(chunk_index as usize) {
+            if slot.is_none() {
+                *slot = Some(payload.to_vec());
+                self.received += 1;
+            }
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.received == self.chunk_count as usize
+    }
+
+    fn finish(&mut self) -> Option<VideoFrame> {
+        if !self.complete() {
+            return None;
+        }
+        let total: usize = self
+            .parts
+            .iter()
+            .map(|p| p.as_ref().map(|v| v.len()).unwrap_or(0))
+            .sum();
+        let mut data = Vec::with_capacity(total);
+        for part in self.parts.iter_mut() {
+            if let Some(bytes) = part.take() {
+                data.extend_from_slice(&bytes);
+            }
+        }
+        Some(VideoFrame {
+            seq: self.seq,
+            flags: self.flags,
+            codec: self.codec,
+            data,
+        })
+    }
+}
+
+fn video_channel() -> &'static (mpsc::SyncSender<VideoFrame>, Mutex<mpsc::Receiver<VideoFrame>>) {
+    VIDEO_CHANNEL.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(4);
+        (tx, Mutex::new(rx))
+    })
+}
+
+fn video_assembler() -> &'static Mutex<Option<VideoAssembler>> {
+    VIDEO_ASSEMBLER.get_or_init(|| Mutex::new(None))
+}
+
+fn clear_video_pipeline() {
+    if let Ok(mut g) = video_assembler().lock() {
+        *g = None;
+    }
+    if let Ok(rx) = video_channel().1.lock() {
+        while rx.try_recv().is_ok() {}
+    }
+}
 static PENDING_ACTIONS: OnceLock<Mutex<PendingQueue>> = OnceLock::new();
 static AUTO_QUEUE_ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -452,6 +564,34 @@ impl ClientSession {
         }
     }
 
+    /// Queue a touch event for the dedicated touch sender thread. Consecutive moves for the
+    /// same slot are coalesced (latest position wins); down/up/cancel stay ordered.
+    fn queue_touch(&self, phase: u8, slot: u8, x: u16, y: u16) {
+        let ev = TouchEvent {
+            phase,
+            slot,
+            x,
+            y,
+        };
+        if let Ok(mut q) = self.pending_touch.lock() {
+            let coalesced = phase == 1
+                && q.back().is_some_and(|last| last.phase == 1 && last.slot == slot);
+            if coalesced {
+                if let Some(last) = q.back_mut() {
+                    *last = ev;
+                }
+            } else {
+                q.push_back(ev);
+            }
+            while q.len() > TOUCH_QUEUE_MAX {
+                q.pop_front();
+            }
+        }
+        if let Some(t) = self.touch_thread.get() {
+            t.unpark();
+        }
+    }
+
     fn handle_server_packet(
         &self,
         pkt: &mut [u8],
@@ -514,6 +654,44 @@ impl ClientSession {
                 let msg = format!("{{\"type\":\"text_sync\",\"state\":{json}}}");
                 let _ = self.event_tx.send(msg);
             }
+            Frame::VideoChunk {
+                seq,
+                flags,
+                codec,
+                chunk_index,
+                chunk_count,
+                payload,
+            } => {
+                if chunk_count == 0
+                    || chunk_index >= chunk_count
+                    || codec != VIDEO_CODEC_H264
+                    || payload.len() > VIDEO_CHUNK_MAX
+                {
+                    return;
+                }
+                let Ok(mut g) = video_assembler().lock() else {
+                    return;
+                };
+                let mut assembler = match g.take() {
+                    Some(a)
+                        if a.seq == seq
+                            && a.flags == flags
+                            && a.codec == codec
+                            && a.chunk_count == chunk_count =>
+                    {
+                        a
+                    }
+                    _ => VideoAssembler::new(seq, flags, codec, chunk_count),
+                };
+                assembler.push(chunk_index, payload);
+                if assembler.complete() {
+                    if let Some(frame) = assembler.finish() {
+                        let _ = video_channel().0.try_send(frame);
+                    }
+                } else {
+                    *g = Some(assembler);
+                }
+            }
             _ => {}
         }
     }
@@ -551,6 +729,15 @@ fn dispatch_or_queue(frame: OwnedFrame) -> bool {
                     sess.queue_scroll(dx_hi, dy_hi);
                     true
                 }
+                OwnedFrame::Touch {
+                    phase,
+                    slot,
+                    x,
+                    y,
+                } => {
+                    sess.queue_touch(phase, slot, x, y);
+                    true
+                }
                 other => sess.send_frame_tcp(&other.as_frame()),
             };
         }
@@ -558,6 +745,9 @@ fn dispatch_or_queue(frame: OwnedFrame) -> bool {
 
     if matches!(&frame, OwnedFrame::MacroTrigger { name } if name.starts_with("cev.display.") || name.starts_with("cev.couch.")) {
         return false; // Never replay desktop control or captured text after reconnect/resume.
+    }
+    if matches!(&frame, OwnedFrame::Touch { .. }) {
+        return false; // Never replay touch contacts after reconnect/resume.
     }
     let Ok(mut q) = pending_actions().lock() else {
         return false;
@@ -571,6 +761,15 @@ fn dispatch_or_queue(frame: OwnedFrame) -> bool {
                 }
                 OwnedFrame::MouseScroll { dx_hi, dy_hi } => {
                     sess.queue_scroll(dx_hi, dy_hi);
+                    true
+                }
+                OwnedFrame::Touch {
+                    phase,
+                    slot,
+                    x,
+                    y,
+                } => {
+                    sess.queue_touch(phase, slot, x, y);
                     true
                 }
                 other => sess.send_frame_tcp(&other.as_frame()),
@@ -599,11 +798,15 @@ fn disconnect_internal(reason: &str) {
             if let Some(t) = sess.motion_thread.get() {
                 t.unpark();
             }
+            if let Some(t) = sess.touch_thread.get() {
+                t.unpark();
+            }
             let _ = sess
                 .event_tx
                 .send(format!("{{\"type\":\"disconnected\",\"reason\":\"{reason}\"}}"));
         }
     }
+    clear_video_pipeline();
 }
 
 fn enable_tcp_keepalive(stream: &TcpStream) {
@@ -781,6 +984,8 @@ fn connect_internal(
         pending_sx_hi: AtomicI32::new(0),
         pending_sy_hi: AtomicI32::new(0),
         motion_thread: OnceLock::new(),
+        pending_touch: Mutex::new(VecDeque::new()),
+        touch_thread: OnceLock::new(),
     });
 
     // Dedicated lock-free coalescing motion/scroll sender thread:
@@ -821,6 +1026,37 @@ fn connect_internal(
             })
             .map_err(|e| format!("spawn motion tx: {e}"))?;
         let _ = sess.motion_thread.set(handle.thread().clone());
+    }
+
+    // Dedicated touch sender thread: drains the ordered touch queue (moves already coalesced
+    // per slot by queue_touch) and writes Frame::Touch directly, outside the UI thread.
+    {
+        let sess_t = sess.clone();
+        let handle = std::thread::Builder::new()
+            .name("cev-cli-touch".into())
+            .spawn(move || {
+                let mut batch: Vec<TouchEvent> = Vec::new();
+                while sess_t.alive.load(Ordering::Relaxed) {
+                    batch.clear();
+                    if let Ok(mut q) = sess_t.pending_touch.lock() {
+                        batch.extend(q.drain(..));
+                    }
+                    if batch.is_empty() {
+                        std::thread::park();
+                        continue;
+                    }
+                    for ev in &batch {
+                        sess_t.send_frame_tcp(&Frame::Touch {
+                            phase: ev.phase,
+                            slot: ev.slot,
+                            x: ev.x,
+                            y: ev.y,
+                        });
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn touch tx: {e}"))?;
+        let _ = sess.touch_thread.set(handle.thread().clone());
     }
 
     // TCP writer thread (blocking recv, zero idle wakeups, batches queued frames)
@@ -874,6 +1110,7 @@ fn connect_internal(
                     .event_tx
                     .send("{\"type\":\"disconnected\",\"reason\":\"write_err\"}".to_string());
             }
+            clear_video_pipeline();
         })
         .map_err(|e| format!("spawn tcp tx: {e}"))?;
 
@@ -906,6 +1143,7 @@ fn connect_internal(
                     .event_tx
                     .send("{\"type\":\"disconnected\",\"reason\":\"eof\"}".to_string());
             }
+            clear_video_pipeline();
         })
         .map_err(|e| format!("spawn tcp rx: {e}"))?;
 
@@ -1305,6 +1543,40 @@ pub extern "system" fn Java_com_fev_cev_nativecore_NativeCore_nativePollEvent<'c
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_fev_cev_nativecore_NativeCore_nativePollVideo<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    timeout_ms: jint,
+) -> jni::sys::jbyteArray {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<jni::sys::jbyteArray> {
+            let msg = {
+                let (_, rx_lock) = video_channel();
+                if let Ok(rx) = rx_lock.lock() {
+                    rx.recv_timeout(Duration::from_millis(timeout_ms.clamp(0, 2000) as u64))
+                        .ok()
+                } else {
+                    None
+                }
+            };
+            match msg {
+                Some(frame) => {
+                    let mut out = Vec::with_capacity(10 + frame.data.len());
+                    out.extend_from_slice(&frame.seq.to_le_bytes());
+                    out.push(frame.flags);
+                    out.push(frame.codec);
+                    out.extend_from_slice(&(frame.data.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&frame.data);
+                    let arr = env.byte_array_from_slice(&out)?;
+                    Ok(arr.into_raw() as jni::sys::jbyteArray)
+                }
+                None => Ok(std::ptr::null_mut()),
+            }
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_fev_cev_nativecore_NativeCore_nativeSendMouseDelta<'caller>(
     _unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
@@ -1599,6 +1871,26 @@ pub extern "system" fn Java_com_fev_cev_nativecore_NativeCore_nativeSendPinchZoo
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_fev_cev_nativecore_NativeCore_nativeSendTouch<'caller>(
+    _unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    phase: jint,
+    slot: jint,
+    x: jint,
+    y: jint,
+) {
+    if !(0..=3).contains(&phase) || !(0..10).contains(&slot) {
+        return;
+    }
+    let _ = dispatch_or_queue(OwnedFrame::Touch {
+        phase: phase as u8,
+        slot: slot as u8,
+        x: x.clamp(0, 65535) as u16,
+        y: y.clamp(0, 65535) as u16,
+    });
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_fev_cev_nativecore_NativeCore_nativeProbeTcp<'caller>(
     _unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
@@ -1674,5 +1966,31 @@ mod tests {
         q.push(t0, OwnedFrame::PullText);
         let after_6s = q.drain_valid(t0 + Duration::from_secs(6));
         assert!(after_6s.is_empty());
+    }
+
+    #[test]
+    fn video_chunks_reassemble_in_order_and_reset_on_new_seq() {
+        let mut a = VideoAssembler::new(9, 1, VIDEO_CODEC_H264, 3);
+        a.push(2, &[3, 4]);
+        assert!(!a.complete());
+        a.push(0, &[1]);
+        a.push(1, &[2]);
+        assert!(a.complete());
+        let frame = a.finish().expect("complete frame");
+        assert_eq!(frame.seq, 9);
+        assert_eq!(frame.flags, 1);
+        assert_eq!(frame.data, vec![1, 2, 3, 4]);
+
+        // A different seq drops the partial old access unit.
+        let mut b = VideoAssembler::new(10, 0, VIDEO_CODEC_H264, 2);
+        b.push(1, &[9]);
+        let mut g = Some(b);
+        let mut next = match g.take() {
+            Some(old) if old.seq == 11 => old,
+            _ => VideoAssembler::new(11, 0, VIDEO_CODEC_H264, 2),
+        };
+        next.push(0, &[7]);
+        next.push(1, &[8]);
+        assert_eq!(next.finish().unwrap().data, vec![7, 8]);
     }
 }

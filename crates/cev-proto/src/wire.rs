@@ -121,7 +121,30 @@ pub enum Frame<'a> {
     ClientState { active: bool },
     /// Client -> Server 2-finger pinch zoom (`delta_hi` > 0 zoom in, < 0 zoom out; `phase`: 0=step, 1=start, 2=end).
     PinchZoom { delta_hi: i16, phase: u8 },
+    /// Client -> Server raw multitouch event for the virtual touchscreen.
+    /// `phase`: 0=down, 1=move, 2=up, 3=cancel-all. `x`/`y` are normalized 0..65535.
+    Touch {
+        phase: u8,
+        slot: u8,
+        x: u16,
+        y: u16,
+    },
+    /// Server -> Client chunk of one encoded video access unit (Annex-B).
+    /// `flags` bit0 = keyframe; `codec` 0 = H.264 Annex-B.
+    VideoChunk {
+        seq: u32,
+        flags: u8,
+        codec: u8,
+        chunk_index: u16,
+        chunk_count: u16,
+        payload: &'a [u8],
+    },
 }
+
+/// Maximum video payload carried in a single `VideoChunk` frame (wire frame limit is u16).
+pub const VIDEO_CHUNK_MAX: usize = 60_000;
+pub const VIDEO_FLAG_KEYFRAME: u8 = 0x01;
+pub const VIDEO_CODEC_H264: u8 = 0;
 
 impl<'a> Frame<'a> {
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, WireError> {
@@ -351,6 +374,45 @@ impl<'a> Frame<'a> {
                 out[3] = *phase;
                 Ok(4)
             }
+            Frame::VideoChunk {
+                seq,
+                flags,
+                codec,
+                chunk_index,
+                chunk_count,
+                payload,
+            } => {
+                let len = payload.len();
+                let total = 13 + len;
+                if len > VIDEO_CHUNK_MAX || out.len() < total {
+                    return Err(WireError::BufferTooSmall);
+                }
+                out[0] = 0x19;
+                out[1..5].copy_from_slice(&seq.to_le_bytes());
+                out[5] = *flags;
+                out[6] = *codec;
+                out[7..9].copy_from_slice(&chunk_index.to_le_bytes());
+                out[9..11].copy_from_slice(&chunk_count.to_le_bytes());
+                out[11..13].copy_from_slice(&(len as u16).to_le_bytes());
+                out[13..total].copy_from_slice(payload);
+                Ok(total)
+            }
+            Frame::Touch {
+                phase,
+                slot,
+                x,
+                y,
+            } => {
+                if out.len() < 7 {
+                    return Err(WireError::BufferTooSmall);
+                }
+                out[0] = 0x1A;
+                out[1] = *phase;
+                out[2] = *slot;
+                out[3..5].copy_from_slice(&x.to_le_bytes());
+                out[5..7].copy_from_slice(&y.to_le_bytes());
+                Ok(7)
+            }
         }
     }
 
@@ -579,6 +641,34 @@ impl<'a> Frame<'a> {
                     phase: buf[3],
                 })
             }
+            0x19 => {
+                if buf.len() < 13 {
+                    return Err(WireError::Truncated);
+                }
+                let len = u16::from_le_bytes([buf[11], buf[12]]) as usize;
+                if len > VIDEO_CHUNK_MAX || buf.len() < 13 + len {
+                    return Err(WireError::Truncated);
+                }
+                Ok(Frame::VideoChunk {
+                    seq: u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]),
+                    flags: buf[5],
+                    codec: buf[6],
+                    chunk_index: u16::from_le_bytes([buf[7], buf[8]]),
+                    chunk_count: u16::from_le_bytes([buf[9], buf[10]]),
+                    payload: &buf[13..13 + len],
+                })
+            }
+            0x1A => {
+                if buf.len() < 7 {
+                    return Err(WireError::Truncated);
+                }
+                Ok(Frame::Touch {
+                    phase: buf[1],
+                    slot: buf[2],
+                    x: u16::from_le_bytes([buf[3], buf[4]]),
+                    y: u16::from_le_bytes([buf[5], buf[6]]),
+                })
+            }
             other => Err(WireError::UnknownType(other)),
         }
     }
@@ -669,6 +759,34 @@ mod tests {
             Frame::PinchZoom {
                 delta_hi: 0,
                 phase: 2,
+            },
+            Frame::VideoChunk {
+                seq: 7,
+                flags: VIDEO_FLAG_KEYFRAME,
+                codec: VIDEO_CODEC_H264,
+                chunk_index: 0,
+                chunk_count: 1,
+                payload: &[0, 0, 0, 1, 0x09, 0xf0],
+            },
+            Frame::VideoChunk {
+                seq: u32::MAX,
+                flags: 0,
+                codec: VIDEO_CODEC_H264,
+                chunk_index: 3,
+                chunk_count: 4,
+                payload: &[],
+            },
+            Frame::Touch {
+                phase: 1,
+                slot: 9,
+                x: 0,
+                y: 65535,
+            },
+            Frame::Touch {
+                phase: 3,
+                slot: 0,
+                x: 32768,
+                y: 1,
             },
         ];
         for f in frames {

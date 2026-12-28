@@ -16,8 +16,10 @@ mod server;
 #[allow(dead_code)]
 mod session_manager;
 mod setup;
+mod touch;
 mod uinput_dev;
 mod video_capture;
+mod video_stream;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;

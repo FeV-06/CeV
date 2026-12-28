@@ -69,6 +69,7 @@ pub struct RemoteDisplay {
     display: Option<String>,
     pointer: Option<crate::remote_pointer::Pointer>,
     pointer_display: Option<String>,
+    touch: Option<crate::touch::Touchscreen>,
     nested_pid: Option<u32>,
     config_path: Option<PathBuf>,
     owner: Option<[u8; 32]>,
@@ -130,6 +131,7 @@ impl RemoteDisplay {
             display: None,
             pointer: None,
             pointer_display: None,
+            touch: None,
             nested_pid: None,
             config_path: None,
             owner: None,
@@ -171,6 +173,9 @@ impl RemoteDisplay {
         }
     }
     pub fn release_existing(&mut self) {
+        if let Some(touch) = self.touch.as_mut() {
+            let _ = touch.cancel_all();
+        }
         if self.existing_claim {
             self.owner = None;
             self.existing_claim = false;
@@ -235,6 +240,7 @@ impl RemoteDisplay {
         self.nested_pid = None;
         self.pointer = None;
         self.pointer_display = None;
+        self.touch = None;
         self.display = None;
         self.owner = None;
         self.existing_claim = false;
@@ -382,6 +388,157 @@ impl RemoteDisplay {
                 self.pointer_for(&display)?.click(x, y)
             }
             View::None => Err("remote desktop not started".into()),
+        }
+    }
+    /// Move the active view's pointer to normalized coordinates without clicking.
+    /// Needed before scroll so the wheel lands on the surface under the fingers.
+    pub fn move_to(&mut self, value: &str) -> Result<(), String> {
+        let (x, y) = value.split_once(',').ok_or("invalid pointer coordinates")?;
+        let x: u32 = x.parse().map_err(|_| "invalid x")?;
+        let y: u32 = y.parse().map_err(|_| "invalid y")?;
+        if x > 65535 || y > 65535 {
+            return Err("pointer coordinates out of range".into());
+        }
+        match self.view.clone() {
+            View::Remote => self.pointer()?.motion_absolute(x, y),
+            View::Existing(crate::existing_session::Physical::X11(display)) => {
+                self.x11(&display)?.move_to(x, y)
+            }
+            View::Existing(crate::existing_session::Physical::Wayland(display)) => {
+                self.pointer_for(&display)?.motion_absolute(x, y)
+            }
+            View::None => Err("remote desktop not started".into()),
+        }
+    }
+    pub fn right_click_at(&mut self, value: &str) -> Result<(), String> {
+        let (x, y) = value.split_once(',').ok_or("invalid pointer coordinates")?;
+        let x: u32 = x.parse().map_err(|_| "invalid x")?;
+        let y: u32 = y.parse().map_err(|_| "invalid y")?;
+        if x > 65535 || y > 65535 {
+            return Err("pointer coordinates out of range".into());
+        }
+        match self.view.clone() {
+            View::Remote => self.pointer()?.right_click_at(x, y),
+            View::Existing(crate::existing_session::Physical::X11(display)) => {
+                self.x11(&display)?.right_click_at(x, y)
+            }
+            View::Existing(crate::existing_session::Physical::Wayland(display)) => {
+                self.pointer_for(&display)?.right_click_at(x, y)
+            }
+            View::None => Err("remote desktop not started".into()),
+        }
+    }
+    /// Forward a raw multitouch event to the existing Wayland desktop's libinput.
+    /// Format: `d|m|u:<slot>:<x>:<y>` or `c` (cancel all contacts). Coordinates are 0..65535.
+    pub fn touch(&mut self, value: &str) -> Result<(), String> {
+        let mut parts = value.split(':');
+        let phase = parts.next().ok_or("invalid touch event")?;
+        if phase == "c" {
+            return self.touch_raw(3, 0, 0, 0);
+        }
+        let slot: usize = parts
+            .next()
+            .ok_or("missing touch slot")?
+            .parse()
+            .map_err(|_| "invalid touch slot")?;
+        let x: i32 = parts
+            .next()
+            .ok_or("missing touch x")?
+            .parse()
+            .map_err(|_| "invalid touch x")?;
+        let y: i32 = parts
+            .next()
+            .ok_or("missing touch y")?
+            .parse()
+            .map_err(|_| "invalid touch y")?;
+        if slot >= crate::touch::MAX_SLOTS || !(0..=65535).contains(&x) || !(0..=65535).contains(&y)
+        {
+            return Err("touch coordinates out of range".into());
+        }
+        let code = match phase {
+            "d" => 0,
+            "m" => 1,
+            "u" => 2,
+            _ => return Err("invalid touch phase".into()),
+        };
+        self.touch_raw(code, slot as u8, x as u16, y as u16)
+    }
+
+    /// Direct multitouch input for the binary `Frame::Touch` lane (no string parsing).
+    /// `phase`: 0=down, 1=move, 2=up, 3=cancel-all.
+    pub fn touch_raw(&mut self, phase: u8, slot: u8, x: u16, y: u16) -> Result<(), String> {
+        match self.view {
+            View::Existing(crate::existing_session::Physical::Wayland(_)) => {}
+            View::Remote => {
+                return Err("touch is only available for an existing Wayland desktop".into())
+            }
+            View::Existing(crate::existing_session::Physical::X11(_)) => {
+                return Err("touch requires a Wayland desktop".into())
+            }
+            View::None => return Err("remote desktop not started".into()),
+        }
+        if self.touch.is_none() {
+            self.touch = Some(
+                crate::touch::Touchscreen::new().map_err(|e| format!("touchscreen: {e}"))?,
+            );
+        }
+        let touch = self.touch.as_mut().ok_or("touchscreen unavailable")?;
+        let slot = slot as usize;
+        if slot >= crate::touch::MAX_SLOTS {
+            return Err("touch slot out of range".into());
+        }
+        let (x, y) = (x as i32, y as i32);
+        match phase {
+            0 => touch.down(slot, x, y).map_err(|e| e.to_string()),
+            1 => touch.move_to(slot, x, y).map_err(|e| e.to_string()),
+            2 => touch.up(slot).map_err(|e| e.to_string()),
+            3 => touch.cancel_all().map_err(|e| e.to_string()),
+            _ => Err("invalid touch phase".into()),
+        }
+    }
+    /// Step application zoom with Ctrl+= / Ctrl+- on the active view.
+    pub fn zoom(&mut self, value: &str) -> Result<(), String> {
+        let steps: i32 = value.parse().map_err(|_| "invalid zoom steps")?;
+        let steps = steps.clamp(-6, 6);
+        if steps == 0 {
+            return Ok(());
+        }
+        let key = if steps > 0 { "equal" } else { "minus" };
+        let count = steps.unsigned_abs();
+        match self.view.clone() {
+            View::Remote => {
+                let display = self.display.clone().ok_or("remote desktop not started")?;
+                for _ in 0..count {
+                    self.wayland_key(&display, 1, key)?;
+                    std::thread::sleep(Duration::from_millis(35));
+                }
+                Ok(())
+            }
+            View::Existing(crate::existing_session::Physical::Wayland(display)) => {
+                for _ in 0..count {
+                    self.wayland_key(&display, 1, key)?;
+                    std::thread::sleep(Duration::from_millis(35));
+                }
+                Ok(())
+            }
+            View::Existing(crate::existing_session::Physical::X11(display)) => {
+                for _ in 0..count {
+                    self.x11(&display)?.key_combo(1, key)?;
+                    std::thread::sleep(Duration::from_millis(35));
+                }
+                Ok(())
+            }
+            View::None => Err("remote desktop not started".into()),
+        }
+    }
+    /// Wayland socket name of the active view (nested Niri in Remote, physical session in Existing Wayland).
+    pub fn active_wayland_display(&self) -> Option<String> {
+        match &self.view {
+            View::Remote => self.display.clone(),
+            View::Existing(crate::existing_session::Physical::Wayland(display)) => {
+                Some(display.clone())
+            }
+            _ => None,
         }
     }
     pub fn drag(&mut self, value: &str) -> Result<(), String> {
@@ -554,13 +711,18 @@ impl RemoteDisplay {
         }
     }
     /// Dispatch a named compositor action to the nested remote compositor.
+    /// `name` may carry an argument as `action:arg` (e.g. `focus-workspace:2`).
     pub fn action(&mut self, name: &str) -> Result<(), String> {
+        let (name, arg) = match name.split_once(':') {
+            Some((n, a)) => (n, Some(a)),
+            None => (name, None),
+        };
         match self.view.clone() {
             View::Remote => {
                 let display = self.display.clone().ok_or("remote desktop not started")?;
                 let pid = self.nested_pid.ok_or("remote compositor not ready")?;
                 let path = self.runtime.join(format!("niri.{display}.{pid}.sock"));
-                let action = crate::niri_ipc::map_named_action(name, None)?;
+                let action = crate::niri_ipc::map_named_action(name, arg)?;
                 let mut sock = niri_ipc::socket::Socket::connect_to(path)
                     .map_err(|e| format!("niri connect: {e}"))?;
                 sock.send(niri_ipc::Request::Action(action))
@@ -569,6 +731,40 @@ impl RemoteDisplay {
                 Ok(())
             }
             _ => Err("compositor actions are only available in remote desktop".into()),
+        }
+    }
+    /// List the nested remote compositor's workspaces (Remote view only).
+    pub fn workspaces(&mut self) -> Result<Vec<serde_json::Value>, String> {
+        match self.view.clone() {
+            View::Remote => {
+                let display = self.display.clone().ok_or("remote desktop not started")?;
+                let pid = self.nested_pid.ok_or("remote compositor not ready")?;
+                let path = self.runtime.join(format!("niri.{display}.{pid}.sock"));
+                let mut sock = niri_ipc::socket::Socket::connect_to(path)
+                    .map_err(|e| format!("niri connect: {e}"))?;
+                let resp = sock
+                    .send(niri_ipc::Request::Workspaces)
+                    .map_err(|e| format!("niri send: {e}"))?
+                    .map_err(|m| format!("niri error: {m}"))?;
+                match resp {
+                    niri_ipc::Response::Workspaces(list) => Ok(list
+                        .into_iter()
+                        .map(|w| {
+                            serde_json::json!({
+                                "id": w.id,
+                                "idx": w.idx,
+                                "name": w.name,
+                                "output": w.output,
+                                "is_active": w.is_active,
+                                "is_focused": w.is_focused,
+                                "is_urgent": w.is_urgent,
+                            })
+                        })
+                        .collect()),
+                    _ => Err("unexpected niri response".into()),
+                }
+            }
+            _ => Err("workspaces are only available in remote desktop".into()),
         }
     }
     fn wayland_input(&self, display: &str, value: &str) -> Result<(), String> {
@@ -606,6 +802,39 @@ impl RemoteDisplay {
                 self.x11(&display)?.input(value)
             }
             View::None => Err("remote desktop not started".into()),
+        }
+    }
+    /// Wayland socket name + runtime dir for the hardware video stream on the active view.
+    pub fn stream_target(&mut self, existing: bool) -> Result<(String, PathBuf), String> {
+        if existing {
+            if std::fs::read_dir(&self.runtime)
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .any(|e| {
+                    let n = e.file_name();
+                    let n = n.to_string_lossy();
+                    n.starts_with("qylock.") && n.ends_with(".locked")
+                })
+            {
+                self.stop_video();
+                return Err("desktop locked; refusing unvalidated lock capture".into());
+            }
+            let physical = crate::existing_session::resolve(&self.runtime)?;
+            match &physical {
+                crate::existing_session::Physical::Wayland(display) => {
+                    let display = display.clone();
+                    self.view = View::Existing(physical);
+                    self.x11_video = None;
+                    Ok((display, self.runtime.clone()))
+                }
+                crate::existing_session::Physical::X11(_) => {
+                    Err("video stream is not supported on X11 yet".into())
+                }
+            }
+        } else {
+            let display = self.display.clone().ok_or("remote desktop not started")?;
+            self.view = View::Remote;
+            Ok((display, self.runtime.clone()))
         }
     }
     pub fn stop_video(&mut self) {
@@ -767,6 +996,20 @@ mod tests {
         }
     }
     #[test]
+    fn rclick_and_zoom_validation() {
+        let mut display = RemoteDisplay::new();
+        assert!(display.right_click_at("70000,0").is_err());
+        assert!(display.right_click_at("abc").is_err());
+        assert!(display.zoom("abc").is_err());
+        assert!(display.zoom("0").is_ok());
+        assert!(display.zoom("1").is_err());
+        assert!(display.right_click_at("100,100").is_err());
+        assert!(display.move_to("70000,0").is_err());
+        assert!(display.move_to("abc").is_err());
+        assert!(display.move_to("100,100").is_err());
+        assert!(display.active_wayland_display().is_none());
+    }
+    #[test]
     fn ownership_is_explicit_and_revocable_with_end() {
         let mut display = RemoteDisplay::new();
         assert!(display.authorize_owner([1; 32], false).is_err());
@@ -802,7 +1045,13 @@ mod tests {
             .expect("remote keyboard");
         display.input("key:Return").expect("remote enter");
         display.click("20000,20000").expect("remote pointer");
+        display.move_to("25000,25000").expect("remote move-to");
         display.right_click().expect("remote right click");
+        display
+            .right_click_at("20000,20000")
+            .expect("remote right click at");
+        display.zoom("1").expect("remote zoom in");
+        display.zoom("-1").expect("remote zoom out");
         display.scroll("30").expect("remote scroll");
         display
             .drag("20000,20000,25000,25000")
