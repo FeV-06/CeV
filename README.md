@@ -10,6 +10,16 @@ CeV pairs a zero-allocation Rust binary protocol (`0xC2` ChaCha20-Poly1305 AEAD 
 
 Latest release: [v0.3.0](https://github.com/FeV-06/CeV/releases/tag/v0.3.0)
 
+### One-command desktop install (Arch Linux)
+
+On a fresh minimal Arch install (with a compositor session), run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/FeV-06/CeV/main/scripts/install-cevd.sh | bash
+```
+
+The script installs runtime dependencies with `pacman`, sets up `/dev/uinput` udev rules and the `input` group, downloads the latest `cevd` release binary to `/usr/local/bin/cevd`, opens `firewalld`/`ufw` ports when a firewall is active, enables `cevd.service`, and prints the pairing QR/PIN. Options: `--version <tag>`, `--build` (from source), `--no-pair`, `--skip-deps`; see `scripts/install-cevd.sh --help`.
+
 - **Android:** `CeV-0.3.0.apk` (arm64-v8a, Android 8.0+) from the release assets
 - **Linux desktop:** `cevd` binary from the release assets, or build with `./scripts/build-all.sh`
 
