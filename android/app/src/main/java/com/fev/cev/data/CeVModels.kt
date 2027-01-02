@@ -3,6 +3,7 @@ package com.fev.cev.data
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.LinkProperties
+import android.net.NetworkCapabilities
 import android.net.Uri
 import androidx.compose.runtime.Immutable
 import kotlinx.serialization.SerialName
@@ -192,6 +193,9 @@ data class CeVSettings(
     val idleDisconnectSecs: Int = 30, // 0 = Never, 30 = 30s idle disconnect
     val adaptiveRefreshRate: Boolean = true,
     val displayMode: Int = 0, // 0 = Split (frame + instrument), 1 = Frame + slide-over pad
+    val streamPreset: String = "auto", // auto | ultra | lan | tailscale | balanced | low
+    val streamTransport: String = "auto", // auto | tcp | udp
+    val streamCodec: String = "auto", // auto | h264 | hevc
 )
 
 enum class ModLatch {
@@ -302,25 +306,84 @@ private fun ipv4ToInt(ip: String): Int? {
     return acc
 }
 
+fun isTailscaleIp(host: String?): Boolean {
+    val ip = ipv4ToInt(host?.trim().orEmpty()) ?: return false
+    val a = (ip ushr 24) and 0xFF
+    val b = (ip ushr 16) and 0xFF
+    return a == 100 && b in 64..127
+}
+
+fun isLanPrivateIp(host: String?): Boolean {
+    val ip = ipv4ToInt(host?.trim().orEmpty()) ?: return false
+    val a = (ip ushr 24) and 0xFF
+    val b = (ip ushr 16) and 0xFF
+    return a == 10 || (a == 172 && b in 16..31) || (a == 192 && b == 168)
+}
+
+/**
+ * Return non-VPN IPv4 subnets across all active networks (Wi-Fi/Ethernet),
+ * skipping VPN interfaces like Tailscale so activeNetwork==VPN never hides the LAN subnet.
+ */
+@Suppress("DEPRECATION")
 private fun getLocalSubnets(context: Context): List<Pair<Int, Int>> {
     val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return emptyList()
-    val net = cm.activeNetwork ?: return emptyList()
-    val lp: LinkProperties = cm.getLinkProperties(net) ?: return emptyList()
     val out = mutableListOf<Pair<Int, Int>>()
-    for (la in lp.linkAddresses) {
-        val addr = la.address
-        if (addr is Inet4Address && !addr.isLoopbackAddress) {
-            val prefix = la.prefixLength.coerceIn(0, 32)
-            val ipBytes = addr.address
-            val ipInt = ((ipBytes[0].toInt() and 0xFF) shl 24) or
-                ((ipBytes[1].toInt() and 0xFF) shl 16) or
-                ((ipBytes[2].toInt() and 0xFF) shl 8) or
-                (ipBytes[3].toInt() and 0xFF)
-            val mask = if (prefix == 0) 0 else (-1 shl (32 - prefix))
-            out.add((ipInt and mask) to mask)
+    for (net in cm.allNetworks) {
+        val caps = cm.getNetworkCapabilities(net) ?: continue
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        ) continue
+        val lp: LinkProperties = cm.getLinkProperties(net) ?: continue
+        for (la in lp.linkAddresses) {
+            val addr = la.address
+            if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                val prefix = la.prefixLength.coerceIn(0, 32)
+                val ipBytes = addr.address
+                val ipInt = ((ipBytes[0].toInt() and 0xFF) shl 24) or
+                    ((ipBytes[1].toInt() and 0xFF) shl 16) or
+                    ((ipBytes[2].toInt() and 0xFF) shl 8) or
+                    (ipBytes[3].toInt() and 0xFF)
+                val mask = if (prefix == 0) 0 else (-1 shl (32 - prefix))
+                out.add((ipInt and mask) to mask)
+            }
         }
     }
     return out
+}
+
+/**
+ * Sort connection candidates deterministically so LAN is always tried before Tailscale:
+ * 0 = same-subnet non-VPN private LAN IPv4
+ * 1 = other RFC1918 private LAN IPv4
+ * 2 = other non-Tailscale non-loopback address (hostname / public IP)
+ * 3 = Tailscale CGNAT (100.64.0.0/10)
+ * 4 = loopback (127.0.0.1)
+ */
+fun orderHostCandidates(candidates: List<String>, localSubnets: List<Pair<Int, Int>>): List<String> {
+    val deduped = linkedSetOf<String>()
+    for (c in candidates) {
+        val trimmed = c.trim()
+        if (trimmed.isNotEmpty()) deduped.add(trimmed)
+    }
+    fun tier(cand: String): Int {
+        if (cand == "127.0.0.1" || cand.equals("localhost", ignoreCase = true)) return 4
+        if (isTailscaleIp(cand)) return 3
+        val ipInt = ipv4ToInt(cand)
+        if (ipInt != null && isLanPrivateIp(cand)) {
+            if (localSubnets.any { (net, mask) -> (ipInt and mask) == net }) return 0
+            return 1
+        }
+        return 2
+    }
+    return deduped.withIndex()
+        .sortedWith(compareBy({ tier(it.value) }, { it.index }))
+        .map { it.value }
+}
+
+fun orderHostCandidates(candidates: List<String>, context: Context?): List<String> {
+    val subnets = if (context != null) getLocalSubnets(context) else emptyList()
+    return orderHostCandidates(candidates, subnets)
 }
 
 fun parseCevUri(raw: String, context: Context? = null): SavedHost? {
@@ -340,19 +403,7 @@ fun parseCevUri(raw: String, context: Context? = null): SavedHost? {
         ?.filter { it.isNotEmpty() }
         ?.forEach { candidates.add(it) }
 
-    val ordered = candidates.toMutableList()
-    if (context != null && ordered.size > 1) {
-        val subnets = getLocalSubnets(context)
-        val matched = ordered.firstOrNull { cand ->
-            val candInt = ipv4ToInt(cand) ?: return@firstOrNull false
-            subnets.any { (net, mask) -> (candInt and mask) == net }
-        }
-        if (matched != null && matched != ordered.first()) {
-            ordered.remove(matched)
-            ordered.add(0, matched)
-        }
-    }
-
+    val ordered = orderHostCandidates(candidates.toList(), context)
     val primary = ordered.first()
     val fallbacks = ordered.drop(1)
     return SavedHost(

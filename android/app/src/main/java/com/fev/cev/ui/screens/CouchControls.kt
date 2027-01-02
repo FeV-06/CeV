@@ -79,7 +79,7 @@ class CouchState(private val scope: CoroutineScope, private val send: (String) -
 
     fun attach() {
         enabled = true
-        query("status")
+        query("status", autoRetry = true)
     }
     fun detach() {
         if (enabled && !panLens && (lastZoom != 0 || inFlight || zooming)) send("cev.couch.zoom:0")
@@ -90,14 +90,26 @@ class CouchState(private val scope: CoroutineScope, private val send: (String) -
         inFlight = false; wanted = 0; lastZoom = 0; error = null
         stopLens()
     }
-    fun query(op: String) {
+    fun query(op: String, autoRetry: Boolean = false) {
         if (!enabled || busy) return
         error = null; busy = true
         if (op != "status") stopLens()
-        send("cev.couch.$op")
         timeout?.cancel()
         timeout = scope.launch {
-            delay(5000)
+            if (autoRetry && op == "status") {
+                // Retry initial status probe quickly to avoid losing a race right after
+                // connect (before cevd finishes registering the session cipher / poller).
+                val waits = longArrayOf(400L, 900L, 1800L, 1900L)
+                for (w in waits) {
+                    if (!enabled || ready || !busy) return@launch
+                    send("cev.couch.$op")
+                    delay(w)
+                }
+            } else {
+                send("cev.couch.$op")
+                delay(5000)
+            }
+            if (!enabled || ready) return@launch
             busy = false
             error = "No Couch reply. Check cevd, then retry."
         }

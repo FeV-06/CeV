@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -14,7 +14,7 @@ use cev_proto::crypto::{
     seal_psk_grant,
 };
 use cev_proto::wire::{
-    DISCOVERY_MAGIC, Frame, VIDEO_CHUNK_MAX, VIDEO_CODEC_H264, VIDEO_FLAG_KEYFRAME,
+    DISCOVERY_MAGIC, Frame, VIDEO_CHUNK_MAX, VIDEO_FLAG_KEYFRAME, VIDEO_UDP_CHUNK_MAX,
 };
 use cev_proto::{MAX_PACKET_SIZE, PROTO_VERSION};
 use serde::Serialize;
@@ -42,12 +42,30 @@ pub struct PairingWindow {
     pub attempts_left: u8,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamTransport {
+    Tcp,
+    Udp,
+}
+
+impl StreamTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StreamTransport::Tcp => "tcp",
+            StreamTransport::Udp => "udp",
+        }
+    }
+}
+
 pub struct TcpClientEntry {
     pub id: u64,
     pub sid: u32,
     pub active: bool,
     pub tx: mpsc::Sender<Vec<u8>>,
     pub queued_bytes: Arc<AtomicUsize>,
+    pub kernel_outq: Arc<AtomicUsize>,
+    pub udp_peer: Option<SocketAddr>,
+    pub is_tailscale: bool,
     pub cipher: Option<Arc<SessionCipher>>,
 
     pub resume_epoch: u64,
@@ -58,6 +76,9 @@ pub struct VideoStreamSession {
     pub stream: crate::video_stream::VideoStream,
     pub owner_sid: u32,
     pub owner_device: [u8; 32],
+    pub preset: &'static str,
+    pub transport: StreamTransport,
+    pub backlog_ms: u32,
 }
 
 pub struct SharedState {
@@ -74,6 +95,7 @@ pub struct SharedState {
     pub has_active_clients: Arc<AtomicBool>,
     pub tcp_clients: Mutex<Vec<TcpClientEntry>>,
     pub udp_sessions: Mutex<HashMap<u32, ReplayWindow>>,
+    pub udp_tx: Mutex<Option<UdpSocket>>,
     pub next_client_id: AtomicU64,
     pub pairing: Mutex<Option<PairingWindow>>,
     pub hostname: String,
@@ -262,25 +284,64 @@ impl SharedState {
             return;
         }
         if request == "cev.display.stats" {
-            let queued = self
+            let (queued, kernel_outq, is_ts, has_udp) = self
                 .tcp_clients
                 .lock()
                 .ok()
-                .and_then(|c| c.iter().find(|c| c.sid == sid).map(|c| c.queued_bytes.load(Ordering::Relaxed)))
-                .unwrap_or(0);
-            let (active, fps, bitrate) = self
-                .video_stream
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|s| (true, s.stream.fps, s.stream.bitrate_kbps)))
-                .unwrap_or((false, 0, 0));
+                .and_then(|c| {
+                    c.iter().find(|c| c.sid == sid).map(|c| {
+                        (
+                            c.queued_bytes.load(Ordering::Relaxed),
+                            c.kernel_outq.load(Ordering::Relaxed),
+                            c.is_tailscale,
+                            c.udp_peer.is_some(),
+                        )
+                    })
+                })
+                .unwrap_or((0, 0, false, false));
+            let (active, fps, bitrate, width, height, preset, transport, codec, cap_drop, enc_drop) =
+                self.video_stream
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref().map(|s| {
+                            let tr = if s.transport == StreamTransport::Udp && has_udp {
+                                "udp"
+                            } else {
+                                "tcp"
+                            };
+                            (
+                                true,
+                                s.stream.fps,
+                                s.stream.bitrate_kbps,
+                                s.stream.width,
+                                s.stream.height,
+                                s.preset,
+                                tr,
+                                s.stream.codec.as_str(),
+                                s.stream.stats.capture_dropped.load(Ordering::Relaxed),
+                                s.stream.stats.encode_dropped.load(Ordering::Relaxed),
+                            )
+                        })
+                    })
+                    .unwrap_or((false, 0, 0, 0, 0, "", "", "", 0, 0));
             let json = serde_json::json!({
                 "kind": "display_stats",
                 "inject_us": self.touch_inject_us.load(Ordering::Relaxed),
-                "queued": queued,
+                "queued": queued.saturating_add(kernel_outq),
+                "user_queued": queued,
+                "kernel_outq": kernel_outq,
                 "active": active,
                 "fps": fps,
                 "bitrate": bitrate,
+                "width": width,
+                "height": height,
+                "preset": preset,
+                "transport": transport,
+                "codec": codec,
+                "cap_drop": cap_drop,
+                "enc_drop": enc_drop,
+                "is_tailscale": is_ts,
             })
             .to_string();
             self.send_text_sync_to(sid, Some(tx), &json);
@@ -339,7 +400,9 @@ impl SharedState {
                     let device_id = device.ok_or("missing device identity")?;
                     let mut parts = arg.split(':');
                     let mode = parts.next().unwrap_or("");
-                    let profile = parts.next().unwrap_or("high");
+                    let profile = parts.next().unwrap_or("auto");
+                    let transport_override = parts.next().unwrap_or("auto");
+                    let codec_override = parts.next().unwrap_or("auto");
                     if mode == "stop" {
                         self.stop_video_stream();
                         return Ok(
@@ -351,9 +414,22 @@ impl SharedState {
                         "remote" => false,
                         _ => return Err("unknown stream mode".into()),
                     };
-                    // Network-aware profile: the phone picks it from its active transport
-                    // (wifi/ethernet -> high, cellular -> low, unknown -> balanced).
-                    let (profile_name, fps, bitrate_kbps) = stream_profile(profile);
+                    let (is_tailscale, has_udp) = self
+                        .tcp_clients
+                        .lock()
+                        .ok()
+                        .and_then(|c| {
+                            c.iter()
+                                .find(|c| c.sid == sid)
+                                .map(|c| (c.is_tailscale, c.udp_peer.is_some()))
+                        })
+                        .unwrap_or((false, false));
+                    let preset = resolve_stream_preset(
+                        profile,
+                        transport_override,
+                        codec_override,
+                        is_tailscale,
+                    );
                     let (display_name, runtime) = {
                         let mut display = self
                             .remote_display
@@ -373,21 +449,46 @@ impl SharedState {
                         display.stream_target(existing)?
                     };
                     self.stop_video_stream();
-                    let stream = crate::video_stream::VideoStream::start(
+                    let mut opts = crate::video_stream::StreamOptions {
+                        fps: preset.fps,
+                        bitrate_kbps: preset.bitrate_kbps,
+                        max_width: preset.max_width,
+                        gop_frames: preset.gop_frames,
+                        codec: preset.codec,
+                    };
+                    let stream = match crate::video_stream::VideoStream::start(
                         &display_name,
                         &runtime,
-                        fps,
-                        bitrate_kbps,
-                    )?;
+                        opts,
+                    ) {
+                        Ok(s) => s,
+                        Err(_e)
+                            if codec_override.eq_ignore_ascii_case("auto")
+                                && opts.codec == crate::video_stream::VideoCodec::Hevc =>
+                        {
+                            opts.codec = crate::video_stream::VideoCodec::H264;
+                            crate::video_stream::VideoStream::start(&display_name, &runtime, opts)?
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let effective_transport =
+                        if preset.transport == StreamTransport::Udp && has_udp {
+                            "udp"
+                        } else {
+                            "tcp"
+                        };
                     let info = serde_json::json!({
                         "kind":"display_stream",
                         "active":true,
-                        "codec":"h264",
+                        "codec":stream.codec.as_str(),
                         "width":stream.width,
                         "height":stream.height,
                         "fps":stream.fps,
-                        "profile":profile_name,
-                        "bitrate":bitrate_kbps,
+                        "profile":preset.name,
+                        "preset":preset.name,
+                        "transport":effective_transport,
+                        "bitrate":stream.bitrate_kbps,
+                        "is_tailscale":is_tailscale,
                     });
                     let mut slot = self
                         .video_stream
@@ -397,6 +498,9 @@ impl SharedState {
                         stream,
                         owner_sid: sid,
                         owner_device: device_id,
+                        preset: preset.name,
+                        transport: preset.transport,
+                        backlog_ms: preset.backlog_ms,
                     });
                     Ok(info)
                 })()
@@ -606,10 +710,11 @@ impl SharedState {
             &mut sealed,
         ) {
             sealed.truncate(slen);
-            queued.fetch_add(sealed.len(), Ordering::Relaxed);
+            let sealed_len = sealed.len();
+            queued.fetch_add(sealed_len, Ordering::Relaxed);
             if tx.send(sealed).is_err() {
                 let _ = queued.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    Some(v.saturating_sub(plen))
+                    Some(v.saturating_sub(sealed_len))
                 });
             }
         }
@@ -751,10 +856,11 @@ impl SharedState {
                 return true;
             };
             sealed.truncate(slen);
-            c.queued_bytes.fetch_add(sealed.len(), Ordering::Relaxed);
+            let sealed_len = sealed.len();
+            c.queued_bytes.fetch_add(sealed_len, Ordering::Relaxed);
             if c.tx.send(sealed).is_err() {
                 let _ = c.queued_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    Some(v.saturating_sub(plen))
+                    Some(v.saturating_sub(sealed_len))
                 });
                 return false;
             }
@@ -1372,6 +1478,7 @@ pub fn run_server(
         has_active_clients: has_active_clients.clone(),
         tcp_clients: Mutex::new(Vec::new()),
         udp_sessions: Mutex::new(HashMap::new()),
+        udp_tx: Mutex::new(None),
         next_client_id: AtomicU64::new(1),
         pairing: Mutex::new(None),
         hostname: read_hostname(),
@@ -1536,6 +1643,14 @@ fn spawn_udp_loop(state: Arc<SharedState>) -> Result<(), String> {
             &rcvbuf as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
+        let sndbuf: libc::c_int = 524_288;
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            &sndbuf as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
         let tos: libc::c_int = 0x10; // IPTOS_LOWDELAY
         libc::setsockopt(
             fd,
@@ -1544,6 +1659,9 @@ fn spawn_udp_loop(state: Arc<SharedState>) -> Result<(), String> {
             &tos as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
+    }
+    if let Ok(mut slot) = state.udp_tx.lock() {
+        *slot = sock.try_clone().ok();
     }
     std::thread::Builder::new()
         .name("cev-udp".into())
@@ -1562,15 +1680,7 @@ fn spawn_udp_loop(state: Arc<SharedState>) -> Result<(), String> {
                     .ok()
                     .and_then(|c| c.iter().find(|c| c.sid == sid).and_then(|c| c.device_id))
                 {
-                    let allowed = crate::device_store::Registry::load(&state.device_registry_path)
-                        .ok()
-                        .map(|r| {
-                            r.devices
-                                .iter()
-                                .any(|d| cev_proto::crypto::decode_hex_32(&d.id) == Some(id))
-                        })
-                        .unwrap_or(false);
-                    if !allowed {
+                    if !state.device_authorized(&id) {
                         continue;
                     }
                 }
@@ -1608,6 +1718,13 @@ fn spawn_udp_loop(state: Arc<SharedState>) -> Result<(), String> {
                     }
                 };
                 if let Some(pt_len) = decoded {
+                    // Remember the client's authenticated UDP peer address so low-latency
+                    // video can stream directly on the same port-49152 UDP socket.
+                    if let Ok(mut clients) = state.tcp_clients.lock() {
+                        if let Some(c) = clients.iter_mut().find(|c| c.sid == sid) {
+                            c.udp_peer = Some(peer);
+                        }
+                    }
                     let pt =
                         &buf[cev_proto::crypto::HEADER_LEN..cev_proto::crypto::HEADER_LEN + pt_len];
                     if let Ok(frame) = Frame::decode(pt) {
@@ -1630,24 +1747,137 @@ struct DiscoveryReply<'a> {
     proto: u8,
 }
 
-/// Video backlog limit: allow at most ~150 ms of encoded video to sit in the TCP send queue
-/// (minimum 64 KB) so a slow phone link never turns into a multi-second input/video delay.
-fn video_backlog_limit(bitrate_kbps: u32) -> usize {
-    ((bitrate_kbps as usize) * 1000 / 8 * 150 / 1000).max(65_536)
+/// True when `addr` lies in Tailscale's CGNAT range (100.64.0.0/10), including IPv4-mapped IPv6.
+fn is_tailscale_ip(addr: SocketAddr) -> bool {
+    let ip = match addr.ip() {
+        std::net::IpAddr::V4(v4) => v4,
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4,
+            None => return false,
+        },
+    };
+    let oct = ip.octets();
+    oct[0] == 100 && (64..=127).contains(&oct[1])
 }
 
-/// Network-aware stream profile chosen by the phone from its active transport.
-fn stream_profile(name: &str) -> (&'static str, u32, u32) {
-    match name {
-        "low" => ("low", 30, 2_500),
-        "balanced" => ("balanced", 60, 5_000),
-        _ => ("high", 120, 12_000),
+#[derive(Clone, Copy, Debug)]
+struct StreamPreset {
+    name: &'static str,
+    fps: u32,
+    bitrate_kbps: u32,
+    max_width: u32,
+    gop_frames: u32,
+    codec: crate::video_stream::VideoCodec,
+    transport: StreamTransport,
+    backlog_ms: u32,
+}
+
+fn stream_preset(name: &str, is_tailscale: bool) -> StreamPreset {
+    use crate::video_stream::VideoCodec::{H264, Hevc};
+    let lower = name.to_ascii_lowercase();
+    let resolved = match lower.as_str() {
+        "auto" => {
+            if is_tailscale {
+                "tailscale"
+            } else {
+                "lan"
+            }
+        }
+        other => other,
+    };
+    match resolved {
+        "ultra" => StreamPreset {
+            name: "ultra",
+            fps: 120,
+            bitrate_kbps: 14_000,
+            max_width: 0,
+            gop_frames: 60,
+            codec: Hevc,
+            transport: StreamTransport::Tcp,
+            backlog_ms: 120,
+        },
+        "high" => StreamPreset {
+            name: "ultra",
+            fps: 120,
+            bitrate_kbps: 12_000,
+            max_width: 0,
+            gop_frames: 60,
+            codec: H264,
+            transport: StreamTransport::Tcp,
+            backlog_ms: 120,
+        },
+        "tailscale" | "ts" => StreamPreset {
+            name: "tailscale",
+            fps: 60,
+            bitrate_kbps: 4_500,
+            max_width: 1600,
+            gop_frames: 30,
+            codec: Hevc,
+            transport: StreamTransport::Udp,
+            backlog_ms: 100,
+        },
+        "balanced" | "bal" => StreamPreset {
+            name: "balanced",
+            fps: 60,
+            bitrate_kbps: 5_000,
+            max_width: 1600,
+            gop_frames: 30,
+            codec: H264,
+            transport: StreamTransport::Tcp,
+            backlog_ms: 120,
+        },
+        "low" | "saver" => StreamPreset {
+            name: "low",
+            fps: 30,
+            bitrate_kbps: 1_800,
+            max_width: 1280,
+            gop_frames: 30,
+            codec: Hevc,
+            transport: StreamTransport::Udp,
+            backlog_ms: 100,
+        },
+        _ => StreamPreset {
+            name: "lan",
+            fps: 90,
+            bitrate_kbps: 9_000,
+            max_width: 1920,
+            gop_frames: 45,
+            codec: H264,
+            transport: StreamTransport::Tcp,
+            backlog_ms: 120,
+        },
     }
+}
+
+fn resolve_stream_preset(
+    name: &str,
+    transport_override: &str,
+    codec_override: &str,
+    is_tailscale: bool,
+) -> StreamPreset {
+    let mut preset = stream_preset(name, is_tailscale);
+    match transport_override.to_ascii_lowercase().as_str() {
+        "tcp" => preset.transport = StreamTransport::Tcp,
+        "udp" => preset.transport = StreamTransport::Udp,
+        _ => {}
+    }
+    match codec_override.to_ascii_lowercase().as_str() {
+        "h264" => preset.codec = crate::video_stream::VideoCodec::H264,
+        "hevc" | "h265" => preset.codec = crate::video_stream::VideoCodec::Hevc,
+        _ => {}
+    }
+    preset
+}
+
+/// Video backlog limit: allow at most `backlog_ms` of encoded video to sit queued across
+/// userspace + kernel TCP send buffer (minimum 48 KB) so slow links never pile up seconds of lag.
+fn video_backlog_limit_ms(bitrate_kbps: u32, backlog_ms: u32) -> usize {
+    ((bitrate_kbps as usize) * 1000 / 8 * (backlog_ms as usize) / 1000).max(49_152)
 }
 
 enum PumpAction {
     Idle,
-    Frames((u32, [u8; 32]), Vec<crate::video_stream::EncodedFrame>, usize),
+    Frames((u32, [u8; 32]), Vec<crate::video_stream::EncodedFrame>, usize, StreamTransport),
     Stop(u32, Option<String>),
 }
 
@@ -1657,6 +1887,8 @@ fn spawn_video_pump(state: Arc<SharedState>) {
         .spawn(move || {
             let mut drop_until_keyframe = false;
             let mut last_owner: Option<(u32, [u8; 32])> = None;
+            let mut udp_plain = vec![0u8; 13 + VIDEO_UDP_CHUNK_MAX];
+            let mut udp_sealed = vec![0u8; 13 + VIDEO_UDP_CHUNK_MAX + 64];
             loop {
                 let action = {
                     let mut guard = match state.video_stream.lock() {
@@ -1672,13 +1904,17 @@ fn spawn_video_pump(state: Arc<SharedState>) {
                         continue;
                     };
                     let owner = (session.owner_sid, session.owner_device);
+                    let transport = session.transport;
                     if last_owner != Some(owner) {
                         last_owner = Some(owner);
                         drop_until_keyframe = false;
                     }
                     match session.stream.recv_timeout(Duration::from_millis(5)) {
                         Ok(first) => {
-                            let limit = video_backlog_limit(session.stream.bitrate_kbps);
+                            let limit = video_backlog_limit_ms(
+                                session.stream.bitrate_kbps,
+                                session.backlog_ms,
+                            );
                             let mut frames = vec![first];
                             while let Ok(next) = session.stream.try_recv() {
                                 frames.push(next);
@@ -1697,7 +1933,7 @@ fn spawn_video_pump(state: Arc<SharedState>) {
                                     frames.clear();
                                 }
                             }
-                            PumpAction::Frames(owner, frames, limit)
+                            PumpAction::Frames(owner, frames, limit, transport)
                         }
                         Err(RecvTimeoutError::Timeout) => {
                             if let Some(error) = session.stream.error() {
@@ -1733,7 +1969,7 @@ fn spawn_video_pump(state: Arc<SharedState>) {
                             state.send_text_sync_to(sid, Some(&tx), &json);
                         }
                     }
-                    PumpAction::Frames((sid, device), frames, backlog_limit) => {
+                    PumpAction::Frames((sid, device), frames, backlog_limit, transport) => {
                         let authorized = state.device_authorized(&device);
                         let target = state.tcp_clients.lock().ok().and_then(|clients| {
                             clients
@@ -1746,9 +1982,19 @@ fn spawn_video_pump(state: Arc<SharedState>) {
                                         && c.resume_epoch
                                             == crate::resume::epoch().load(Ordering::SeqCst)
                                 })
-                                .map(|c| (c.tx.clone(), c.queued_bytes.clone()))
+                                .map(|c| {
+                                    (
+                                        c.tx.clone(),
+                                        c.queued_bytes.clone(),
+                                        c.kernel_outq.clone(),
+                                        c.udp_peer,
+                                        c.cipher.clone(),
+                                    )
+                                })
                         });
-                        let Some((tx, queued)) = target.filter(|_| authorized) else {
+                        let Some((tx, queued, kernel_outq, udp_peer, device_cipher)) =
+                            target.filter(|_| authorized)
+                        else {
                             state.stop_video_stream();
                             last_owner = None;
                             if let Some(tx) = state.tcp_clients.lock().ok().and_then(|c| {
@@ -1764,9 +2010,20 @@ fn spawn_video_pump(state: Arc<SharedState>) {
                             }
                             continue;
                         };
+                        let udp_sock = if transport == StreamTransport::Udp && udp_peer.is_some() {
+                            state.udp_tx.lock().ok().and_then(|g| g.as_ref().and_then(|s| s.try_clone().ok()))
+                        } else {
+                            None
+                        };
+                        let use_udp = udp_sock.is_some() && udp_peer.is_some();
                         for frame in frames {
-                            if queued.load(Ordering::Relaxed) > backlog_limit {
-                                drop_until_keyframe = true;
+                            if !use_udp {
+                                let total_backlog = queued
+                                    .load(Ordering::Relaxed)
+                                    .saturating_add(kernel_outq.load(Ordering::Relaxed));
+                                if total_backlog > backlog_limit {
+                                    drop_until_keyframe = true;
+                                }
                             }
                             if drop_until_keyframe {
                                 if !frame.keyframe {
@@ -1774,8 +2031,12 @@ fn spawn_video_pump(state: Arc<SharedState>) {
                                 }
                                 drop_until_keyframe = false;
                             }
-                            let chunks: Vec<&[u8]> =
-                                frame.data.chunks(VIDEO_CHUNK_MAX).collect();
+                            let chunk_max = if use_udp {
+                                VIDEO_UDP_CHUNK_MAX
+                            } else {
+                                VIDEO_CHUNK_MAX
+                            };
+                            let chunks: Vec<&[u8]> = frame.data.chunks(chunk_max).collect();
                             let count = chunks.len();
                             if count == 0 || count > u16::MAX as usize {
                                 continue;
@@ -1785,22 +2046,48 @@ fn spawn_video_pump(state: Arc<SharedState>) {
                             } else {
                                 0
                             };
-                            for (index, chunk) in chunks.into_iter().enumerate() {
-                                let chunk_frame = Frame::VideoChunk {
-                                    seq: frame.seq,
-                                    flags,
-                                    codec: VIDEO_CODEC_H264,
-                                    chunk_index: index as u16,
-                                    chunk_count: count as u16,
-                                    payload: chunk,
-                                };
-                                state.send_frame_counted_to(
-                                    sid,
-                                    &tx,
-                                    &chunk_frame,
-                                    3 + 13 + chunk.len(),
-                                    &queued,
-                                );
+                            let codec_wire = frame.codec.wire_id();
+                            if let (Some(sock), Some(peer)) = (udp_sock.as_ref(), udp_peer) {
+                                let cipher = device_cipher.as_deref().unwrap_or(&state.cipher);
+                                for (index, chunk) in chunks.into_iter().enumerate() {
+                                    let chunk_frame = Frame::VideoChunk {
+                                        seq: frame.seq,
+                                        flags,
+                                        codec: codec_wire,
+                                        chunk_index: index as u16,
+                                        chunk_count: count as u16,
+                                        payload: chunk,
+                                    };
+                                    if let Ok(plen) = chunk_frame.encode(&mut udp_plain) {
+                                        if let Ok(slen) = cipher.seal_into_session(
+                                            Direction::ServerToClient,
+                                            sid,
+                                            FLAG_DATA,
+                                            &udp_plain[..plen],
+                                            &mut udp_sealed,
+                                        ) {
+                                            let _ = sock.send_to(&udp_sealed[..slen], peer);
+                                        }
+                                    }
+                                }
+                            } else {
+                                for (index, chunk) in chunks.into_iter().enumerate() {
+                                    let chunk_frame = Frame::VideoChunk {
+                                        seq: frame.seq,
+                                        flags,
+                                        codec: codec_wire,
+                                        chunk_index: index as u16,
+                                        chunk_count: count as u16,
+                                        payload: chunk,
+                                    };
+                                    state.send_frame_counted_to(
+                                        sid,
+                                        &tx,
+                                        &chunk_frame,
+                                        3 + 13 + chunk.len(),
+                                        &queued,
+                                    );
+                                }
                             }
                         }
                     }
@@ -1907,17 +2194,42 @@ fn handle_ctl_conn(state: &SharedState, mut stream: UnixStream) {
 }
 
 fn write_tcp_frame(stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
-    let len = payload.len() as u16;
-    if payload.len() <= 2046 {
-        let mut buf = [0u8; 2048];
-        buf[..2].copy_from_slice(&len.to_le_bytes());
-        buf[2..2 + payload.len()].copy_from_slice(payload);
-        stream.write_all(&buf[..2 + payload.len()])
+    let len_bytes = (payload.len() as u16).to_le_bytes();
+    // Write 2-byte length prefix + payload in a single vectored syscall without heap alloc.
+    let mut header_off = 0usize;
+    let mut payload_off = 0usize;
+    while header_off < 2 || payload_off < payload.len() {
+        let h = &len_bytes[header_off..];
+        let p = &payload[payload_off..];
+        let n = if !h.is_empty() {
+            stream.write_vectored(&[IoSlice::new(h), IoSlice::new(p)])?
+        } else {
+            stream.write(p)?
+        };
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write tcp frame",
+            ));
+        }
+        let h_rem = 2 - header_off;
+        if n <= h_rem {
+            header_off += n;
+        } else {
+            header_off = 2;
+            payload_off += n - h_rem;
+        }
+    }
+    Ok(())
+}
+
+fn tcp_kernel_outq(stream: &TcpStream) -> usize {
+    let mut outq: libc::c_int = 0;
+    let rc = unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &mut outq) };
+    if rc == 0 && outq > 0 {
+        outq as usize
     } else {
-        let mut buf = Vec::with_capacity(2 + payload.len());
-        buf.extend_from_slice(&len.to_le_bytes());
-        buf.extend_from_slice(payload);
-        stream.write_all(&buf)
+        0
     }
 }
 
@@ -1974,6 +2286,24 @@ fn enable_tcp_keepalive(stream: &TcpStream) {
             libc::IPPROTO_TCP,
             libc::TCP_KEEPCNT,
             &cnt as *const _ as *const libc::c_void,
+            len,
+        );
+        // Mark interactive low-delay TOS and cap unsent kernel TCP bytes so Tailscale links
+        // cannot accumulate megabytes of stale video frames inside the socket buffer.
+        let tos: libc::c_int = 0x10; // IPTOS_LOWDELAY
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_IP,
+            libc::IP_TOS,
+            &tos as *const _ as *const libc::c_void,
+            len,
+        );
+        let lowat: libc::c_int = 32 * 1024;
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            &lowat as *const _ as *const libc::c_void,
             len,
         );
     }
@@ -2069,6 +2399,8 @@ fn handle_tcp_client(state: Arc<SharedState>, mut stream: TcpStream) {
     let client_id = state.next_client_id.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     let queued_bytes = Arc::new(AtomicUsize::new(0));
+    let kernel_outq = Arc::new(AtomicUsize::new(0));
+    let is_tailscale = peer.map(is_tailscale_ip).unwrap_or(false);
     {
         let mut clients = state.tcp_clients.lock().unwrap();
         clients.push(TcpClientEntry {
@@ -2077,6 +2409,9 @@ fn handle_tcp_client(state: Arc<SharedState>, mut stream: TcpStream) {
             active: true,
             tx: tx.clone(),
             queued_bytes: queued_bytes.clone(),
+            kernel_outq: kernel_outq.clone(),
+            udp_peer: None,
+            is_tailscale,
             cipher: selected_cipher.clone(),
             device_id: selected_device,
             resume_epoch: crate::resume::epoch().load(Ordering::SeqCst),
@@ -2105,6 +2440,7 @@ fn handle_tcp_client(state: Arc<SharedState>, mut stream: TcpStream) {
                     .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                         Some(v.saturating_sub(pkt.len()))
                     });
+                kernel_outq.store(tcp_kernel_outq(&writer_stream), Ordering::Relaxed);
                 if written.is_err() {
                     break;
                 }
@@ -2354,7 +2690,13 @@ fn is_overlay_iface(iface: &str, ip: &str) -> bool {
         || lower.starts_with("wg")
         || lower.starts_with("tun")
         || lower.starts_with("tap")
-        || ip.starts_with("100.")
+        || ip
+            .parse::<std::net::Ipv4Addr>()
+            .map(|v4| {
+                let oct = v4.octets();
+                oct[0] == 100 && (64..=127).contains(&oct[1])
+            })
+            .unwrap_or(false)
 }
 
 pub fn parse_lan_ips_from_ip_output(text: &str) -> Vec<String> {
@@ -2472,6 +2814,7 @@ mod tests {
             has_active_clients: Arc::new(AtomicBool::new(false)),
             tcp_clients: Mutex::new(Vec::new()),
             udp_sessions: Mutex::new(HashMap::new()),
+            udp_tx: Mutex::new(None),
             next_client_id: AtomicU64::new(1),
             pairing: Mutex::new(None),
             hostname: "test-host".into(),
@@ -2812,6 +3155,7 @@ mod tests {
             has_active_clients: Arc::new(AtomicBool::new(false)),
             tcp_clients: Mutex::new(Vec::new()),
             udp_sessions: Mutex::new(HashMap::new()),
+            udp_tx: Mutex::new(None),
             next_client_id: AtomicU64::new(1),
             pairing: Mutex::new(None),
             hostname: "live-test".into(),
@@ -3006,6 +3350,7 @@ mod tests {
             has_active_clients: Arc::new(AtomicBool::new(false)),
             tcp_clients: Mutex::new(Vec::new()),
             udp_sessions: Mutex::new(HashMap::new()),
+            udp_tx: Mutex::new(None),
             next_client_id: AtomicU64::new(1),
             pairing: Mutex::new(None),
             hostname: "test".into(),
@@ -3077,15 +3422,34 @@ mod tests {
 
     #[test]
     fn stream_profiles_scale_with_link() {
-        assert_eq!(stream_profile("high"), ("high", 120, 12_000));
-        assert_eq!(stream_profile("balanced"), ("balanced", 60, 5_000));
-        assert_eq!(stream_profile("low"), ("low", 30, 2_500));
-        // Unknown profile falls back to the LAN default.
-        assert_eq!(stream_profile("nope"), ("high", 120, 12_000));
-        // Backlog is capped to ~150 ms of video, with a 64 KB floor.
-        assert_eq!(video_backlog_limit(12_000), 225_000);
-        assert_eq!(video_backlog_limit(5_000), 93_750);
-        assert_eq!(video_backlog_limit(2_500), 65_536);
+        let ultra = stream_preset("ultra", false);
+        assert_eq!((ultra.name, ultra.fps, ultra.bitrate_kbps, ultra.max_width), ("ultra", 120, 14_000, 0));
+        let high = stream_preset("high", false);
+        assert_eq!((high.name, high.fps, high.bitrate_kbps), ("ultra", 120, 12_000));
+        let ts = stream_preset("tailscale", false);
+        assert_eq!((ts.name, ts.fps, ts.bitrate_kbps, ts.max_width, ts.transport), ("tailscale", 60, 4_500, 1600, StreamTransport::Udp));
+        let auto_ts = stream_preset("auto", true);
+        assert_eq!(auto_ts.name, "tailscale");
+        let auto_lan = stream_preset("auto", false);
+        assert_eq!(auto_lan.name, "lan");
+        let bal = stream_preset("balanced", false);
+        assert_eq!((bal.name, bal.fps, bal.bitrate_kbps, bal.transport), ("balanced", 60, 5_000, StreamTransport::Tcp));
+        let low = stream_preset("low", false);
+        assert_eq!((low.name, low.fps, low.bitrate_kbps, low.max_width), ("low", 30, 1_800, 1280));
+        // Overrides win over preset defaults.
+        let ov = resolve_stream_preset("tailscale", "tcp", "h264", true);
+        assert_eq!(ov.transport, StreamTransport::Tcp);
+        assert_eq!(ov.codec, crate::video_stream::VideoCodec::H264);
+        // Tailscale CGNAT detection (100.64.0.0/10 and IPv4-mapped IPv6).
+        assert!(is_tailscale_ip("100.91.156.92:49152".parse().unwrap()));
+        assert!(is_tailscale_ip("100.123.255.36:49152".parse().unwrap()));
+        assert!(is_tailscale_ip("[::ffff:100.91.156.92]:49152".parse().unwrap()));
+        assert!(!is_tailscale_ip("192.168.1.10:49152".parse().unwrap()));
+        assert!(!is_tailscale_ip("100.63.255.255:49152".parse().unwrap()));
+        // Backlog is capped to budget ms with a 48 KB floor.
+        assert_eq!(video_backlog_limit_ms(12_000, 120), 180_000);
+        assert_eq!(video_backlog_limit_ms(4_500, 100), 56_250);
+        assert_eq!(video_backlog_limit_ms(1_800, 100), 49_152);
     }
 
     #[test]
@@ -3106,6 +3470,7 @@ mod tests {
             has_active_clients: Arc::new(AtomicBool::new(true)),
             tcp_clients: Mutex::new(Vec::new()),
             udp_sessions: Mutex::new(HashMap::new()),
+            udp_tx: Mutex::new(None),
             next_client_id: AtomicU64::new(1),
             pairing: Mutex::new(None),
             hostname: "test-host".into(),
@@ -3134,6 +3499,9 @@ mod tests {
             active: true,
             tx: tx.clone(),
             queued_bytes: Arc::new(AtomicUsize::new(0)),
+            kernel_outq: Arc::new(AtomicUsize::new(0)),
+            udp_peer: None,
+            is_tailscale: false,
             cipher: None,
             device_id: None,
 

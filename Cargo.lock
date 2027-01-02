@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "cev-core"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "cev-proto",
  "jni",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "cev-proto"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "chacha20poly1305",
  "getrandom",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "cevd"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "cev-proto",
  "clap",

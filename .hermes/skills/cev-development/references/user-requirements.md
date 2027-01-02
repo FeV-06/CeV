@@ -51,6 +51,9 @@
     - Existing Wayland desktop gets raw multitouch (10 slots) on the Screen tab; Remote stays pointer/pad. `TOUCH ⇄ PAD` toggle (Existing only); pad mode docks the trackpad panel left (46%, max 460 dp) with the vertical scroll rail on the far-right edge.
   - **Touch latency priority lanes (user-approved 2026-12-27):** touch as its own small binary frame, cached device authorization, ordered down/up/cancel with coalesced moves, dedicated Android touch thread, off-main frame decode/JSON parse.
   - **Mobile-aware stream + instrumentation (user-approved 2026-12-27, Option B + C):** choose stream profile from the phone's active transport (wifi/ethernet high, cellular low, else balanced), latest-wins video with ~150 ms backlog and newest-keyframe jump, host inject-time stats in the HUD, JPEG fallback poll backoff.
+- **Screen transport low-latency / Tailscale + user-changeable presets (2027-01-01):** optimize screen transport further for low latency and Tailscale-bound connections (MTU 1280 UDP lane, TCP `TCP_NOTSENT_LOWAT`/`TIOCOUTQ`, NVENC ULL + tight VBV + HEVC + downscaling), and expose user-changeable presets (`auto`/`ultra`/`lan`/`tailscale`/`balanced`/`low`, plus transport & codec) with live switching.
+- **Plain-English dropdown UI (2027-01-01):** avoid squeezed button rows; present screen quality settings as intuitive dropdowns with human-friendly labels/descriptions (`Auto (Recommended)`, `Home Wi-Fi`, `Remote (Low Latency)`, etc.) rather than cryptic acronyms.
+- **LAN-first QR pairing fallback (2027-01-01):** when connecting via QR scanner (`cevd pair`), always prioritize LAN over Tailscale (even if Tailscale VPN is active on the phone or a prior session fell back to Tailscale); only try Tailscale if LAN fails.
 
 ## Standing User & Environment Constraints
 

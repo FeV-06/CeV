@@ -197,105 +197,109 @@ fun StickyModBar(
     Row(
         modifier = modifier
             .then(if (modsOnly) Modifier.wrapContentWidth() else Modifier.fillMaxWidth())
-            .padding(horizontal = if (modsOnly) 8.dp else 10.dp, vertical = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+            .padding(horizontal = if (modsOnly) 8.dp else 10.dp, vertical = 3.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Dedicated IME drawer toggle pinned cleanly on the left
-        Box(
+        // Pinned left group: IME toggle + modifiers inside one clean container pill
+        Row(
             modifier = Modifier
-                .height(30.dp)
-                .widthIn(min = 34.dp)
-                .clip(RoundedCornerShape(7.dp))
-                .background(if (imeVisible) CeVColors.Amber else CeVColors.SurfaceElevated)
-                .border(
-                    1.dp,
-                    if (imeVisible) CeVColors.AmberGlow else CeVColors.Border,
-                    RoundedCornerShape(7.dp),
-                )
-                .clickable {
-                    NativeCore.notifyUserActivity()
-                    tick()
-                    onToggleIme()
-                }
-                .padding(horizontal = 7.dp),
-            contentAlignment = Alignment.Center,
+                .clip(RoundedCornerShape(11.dp))
+                .background(CeVColors.SurfaceCard)
+                .border(1.dp, CeVColors.BorderSubtle, RoundedCornerShape(11.dp))
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                imageVector = CeVIcons.Keyboard,
-                contentDescription = "System Keyboard",
-                tint = if (imeVisible) CeVColors.BgApp else CeVColors.TextPrimary,
-                modifier = Modifier.size(14.dp),
-            )
-        }
-
-        AnimatedVisibility(visible = mods.anyActive()) {
             Box(
                 modifier = Modifier
-                    .height(30.dp)
-                    .clip(RoundedCornerShape(7.dp))
-                    .background(CeVColors.AmberSubtle)
-                    .border(1.dp, CeVColors.Amber, RoundedCornerShape(7.dp))
+                    .height(34.dp)
+                    .widthIn(min = 34.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (imeVisible) CeVColors.Amber else CeVColors.SurfaceElevated)
                     .clickable {
                         NativeCore.notifyUserActivity()
                         tick()
-                        onModsChange(StickyMods())
-                        bridge.releaseAll()
+                        onToggleIme()
                     }
                     .padding(horizontal = 7.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = "REL",
-                    color = CeVColors.Amber,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 9.5.sp,
+                Icon(
+                    imageVector = CeVIcons.Keyboard,
+                    contentDescription = "System Keyboard",
+                    tint = if (imeVisible) CeVColors.BgApp else CeVColors.TextPrimary,
+                    modifier = Modifier.size(15.dp),
                 )
+            }
+
+            ModChip("SUP", mods.meta, height = 34.dp) {
+                NativeCore.notifyUserActivity()
+                tick()
+                onModsChange(mods.copy(meta = cycleModLatch(mods.meta)))
+            }
+            ModChip("CTL", mods.ctrl, height = 34.dp) {
+                NativeCore.notifyUserActivity()
+                tick()
+                onModsChange(mods.copy(ctrl = cycleModLatch(mods.ctrl)))
+            }
+            ModChip("ALT", mods.alt, height = 34.dp) {
+                NativeCore.notifyUserActivity()
+                tick()
+                onModsChange(mods.copy(alt = cycleModLatch(mods.alt)))
+            }
+            ModChip("SHF", mods.shift, height = 34.dp) {
+                NativeCore.notifyUserActivity()
+                tick()
+                onModsChange(mods.copy(shift = cycleModLatch(mods.shift)))
+            }
+
+            AnimatedVisibility(visible = mods.anyActive() || modsOnly) {
+                Box(
+                    modifier = Modifier
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(
+                            if (mods.anyActive()) CeVColors.Offline.copy(alpha = 0.14f)
+                            else Color.Transparent,
+                        )
+                        .border(
+                            1.dp,
+                            if (mods.anyActive()) CeVColors.Offline.copy(alpha = 0.4f)
+                            else Color.Transparent,
+                            RoundedCornerShape(8.dp),
+                        )
+                        .clickable {
+                            NativeCore.notifyUserActivity()
+                            tick()
+                            onModsChange(StickyMods())
+                            bridge.releaseAll()
+                        }
+                        .padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "REL",
+                        color = if (mods.anyActive()) CeVColors.Offline else CeVColors.TextSecondary,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.sp,
+                    )
+                }
             }
         }
 
-        Box(
-            modifier = Modifier
-                .width(1.dp)
-                .height(16.dp)
-                .background(CeVColors.Border),
-        )
-
-        Box(modifier = if (modsOnly) Modifier else Modifier.weight(1f)) {
-            Row(
-                modifier = if (modsOnly) Modifier else Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                ModChip("SUPER", mods.meta) {
-                    NativeCore.notifyUserActivity()
-                    tick()
-                    onModsChange(mods.copy(meta = cycleModLatch(mods.meta)))
-                }
-                ModChip("CTRL", mods.ctrl) {
-                    NativeCore.notifyUserActivity()
-                    tick()
-                    onModsChange(mods.copy(ctrl = cycleModLatch(mods.ctrl)))
-                }
-                ModChip("ALT", mods.alt) {
-                    NativeCore.notifyUserActivity()
-                    tick()
-                    onModsChange(mods.copy(alt = cycleModLatch(mods.alt)))
-                }
-                ModChip("SHIFT", mods.shift) {
-                    NativeCore.notifyUserActivity()
-                    tick()
-                    onModsChange(mods.copy(shift = cycleModLatch(mods.shift)))
-                }
-                if (modsOnly) {
-                    QuickKeyChip("REL") {
-                        NativeCore.notifyUserActivity()
-                        tick()
-                        onModsChange(StickyMods())
-                        bridge.releaseAll()
-                    }
-                } else {
+        if (!modsOnly) {
+            // Scrollable right group: quick action keys (fixes previously unattached scrollState)
+            Box(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(scrollState)
+                        .padding(vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     QuickKeyChip("ESC") { tick(); sendKeyWithMods(EvdevKeys.ESC, mods, onModsChange, bridge = bridge) }
                     QuickKeyChip("TAB") { tick(); sendKeyWithMods(EvdevKeys.TAB, mods, onModsChange, bridge = bridge) }
                     QuickKeyChip("RET") {
@@ -341,27 +345,21 @@ fun StickyModBar(
                             if (!hasMods) liveText.moveCursorRight() else liveText.markDesynced(),
                         )
                     }
-                    QuickKeyChip("REL") {
-                        NativeCore.notifyUserActivity()
-                        tick()
-                        onModsChange(StickyMods())
-                        bridge.releaseAll()
-                    }
                     Spacer(Modifier.width(10.dp))
                 }
-            }
-            if (!modsOnly && scrollState.canScrollForward) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .width(14.dp)
-                        .height(30.dp)
-                        .background(
-                            Brush.horizontalGradient(
-                                colors = listOf(Color.Transparent, bgApp),
+                if (scrollState.canScrollForward) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .width(18.dp)
+                            .height(34.dp)
+                            .background(
+                                Brush.horizontalGradient(
+                                    colors = listOf(Color.Transparent, bgApp),
+                                ),
                             ),
-                        ),
-                )
+                    )
+                }
             }
         }
     }
@@ -372,18 +370,19 @@ fun ModChip(
     label: String,
     state: ModLatch,
     width: Dp? = null,
-    height: Dp = 30.dp,
+    height: Dp = 34.dp,
+    subtle: Boolean = true,
     onClick: () -> Unit,
 ) {
     val bg = when (state) {
-        ModLatch.OFF -> CeVColors.SurfaceCard
+        ModLatch.OFF -> if (subtle) Color.Transparent else CeVColors.SurfaceCard
         ModLatch.LATCHED -> CeVColors.AmberSubtle
         ModLatch.LOCKED -> CeVColors.Amber
     }
     val border = when (state) {
-        ModLatch.OFF -> CeVColors.Border
-        ModLatch.LATCHED -> CeVColors.Amber
-        ModLatch.LOCKED -> CeVColors.AmberGlow
+        ModLatch.OFF -> if (subtle) Color.Transparent else CeVColors.Border
+        ModLatch.LATCHED -> CeVColors.AmberStroke
+        ModLatch.LOCKED -> CeVColors.Amber
     }
     val fg = when (state) {
         ModLatch.OFF -> CeVColors.TextSecondary
@@ -394,11 +393,11 @@ fun ModChip(
         modifier = Modifier
             .then(if (width != null) Modifier.width(width) else Modifier)
             .height(height)
-            .clip(RoundedCornerShape(7.dp))
+            .clip(RoundedCornerShape(8.dp))
             .background(bg)
-            .border(1.dp, border, RoundedCornerShape(7.dp))
+            .border(1.dp, border, RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = if (width != null) 0.dp else 7.dp),
+            .padding(horizontal = if (width != null) 0.dp else 8.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -406,7 +405,7 @@ fun ModChip(
             color = fg,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Bold,
-            fontSize = 9.5.sp,
+            fontSize = 10.sp,
         )
     }
 }
@@ -423,6 +422,8 @@ fun VerticalModStrip(
     onToggleIme: () -> Unit,
     haptics: Boolean,
     bridge: KeyBridge = LocalKeyBridge,
+    zoomLabel: String? = null,
+    onCycleZoom: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val view = LocalView.current
@@ -431,42 +432,49 @@ fun VerticalModStrip(
     }
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(11.dp))
-            .background(Color.Black.copy(alpha = 0.55f))
-            .padding(4.dp),
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFF0C0A09).copy(alpha = 0.78f))
+            .border(1.dp, Color.White.copy(alpha = 0.09f), RoundedCornerShape(14.dp))
+            .padding(5.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        ModChip("SUP", mods.meta, width = 34.dp, height = 28.dp) {
+        ModChip("SUP", mods.meta, width = 44.dp, height = 34.dp) {
             NativeCore.notifyUserActivity()
             tick()
             onModsChange(mods.copy(meta = cycleModLatch(mods.meta)))
         }
-        ModChip("CTL", mods.ctrl, width = 34.dp, height = 28.dp) {
+        ModChip("CTL", mods.ctrl, width = 44.dp, height = 34.dp) {
             NativeCore.notifyUserActivity()
             tick()
             onModsChange(mods.copy(ctrl = cycleModLatch(mods.ctrl)))
         }
-        ModChip("ALT", mods.alt, width = 34.dp, height = 28.dp) {
+        ModChip("ALT", mods.alt, width = 44.dp, height = 34.dp) {
             NativeCore.notifyUserActivity()
             tick()
             onModsChange(mods.copy(alt = cycleModLatch(mods.alt)))
         }
-        ModChip("SHF", mods.shift, width = 34.dp, height = 28.dp) {
+        ModChip("SHF", mods.shift, width = 44.dp, height = 34.dp) {
             NativeCore.notifyUserActivity()
             tick()
             onModsChange(mods.copy(shift = cycleModLatch(mods.shift)))
         }
         Box(
             modifier = Modifier
-                .width(34.dp)
-                .height(28.dp)
-                .clip(RoundedCornerShape(7.dp))
-                .background(if (mods.anyActive()) CeVColors.AmberSubtle else CeVColors.SurfaceElevated)
+                .width(22.dp)
+                .height(1.dp)
+                .background(CeVColors.Border),
+        )
+        Box(
+            modifier = Modifier
+                .width(44.dp)
+                .height(34.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(if (mods.anyActive()) CeVColors.AmberSubtle else Color.White.copy(alpha = 0.04f))
                 .border(
                     1.dp,
-                    if (mods.anyActive()) CeVColors.Amber else CeVColors.Border,
-                    RoundedCornerShape(7.dp),
+                    if (mods.anyActive()) CeVColors.AmberStroke else Color.Transparent,
+                    RoundedCornerShape(9.dp),
                 )
                 .clickable {
                     NativeCore.notifyUserActivity()
@@ -486,20 +494,14 @@ fun VerticalModStrip(
         }
         Box(
             modifier = Modifier
-                .width(18.dp)
-                .height(1.dp)
-                .background(CeVColors.Border),
-        )
-        Box(
-            modifier = Modifier
-                .width(34.dp)
-                .height(28.dp)
-                .clip(RoundedCornerShape(7.dp))
+                .width(44.dp)
+                .height(34.dp)
+                .clip(RoundedCornerShape(9.dp))
                 .background(if (imeVisible) CeVColors.Amber else CeVColors.SurfaceElevated)
                 .border(
                     1.dp,
-                    if (imeVisible) CeVColors.AmberGlow else CeVColors.Border,
-                    RoundedCornerShape(7.dp),
+                    if (imeVisible) CeVColors.Amber else CeVColors.Border,
+                    RoundedCornerShape(9.dp),
                 )
                 .clickable {
                     NativeCore.notifyUserActivity()
@@ -512,8 +514,32 @@ fun VerticalModStrip(
                 imageVector = CeVIcons.Keyboard,
                 contentDescription = "System Keyboard",
                 tint = if (imeVisible) CeVColors.BgApp else CeVColors.TextPrimary,
-                modifier = Modifier.size(14.dp),
+                modifier = Modifier.size(15.dp),
             )
+        }
+        if (zoomLabel != null && onCycleZoom != null) {
+            Box(
+                modifier = Modifier
+                    .width(44.dp)
+                    .height(30.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(CeVColors.AmberSubtle)
+                    .border(1.dp, CeVColors.AmberStroke, RoundedCornerShape(9.dp))
+                    .clickable {
+                        NativeCore.notifyUserActivity()
+                        tick()
+                        onCycleZoom()
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = zoomLabel,
+                    color = CeVColors.Amber,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 9.5.sp,
+                )
+            }
         }
     }
 }
@@ -522,12 +548,13 @@ fun VerticalModStrip(
 private fun QuickKeyChip(label: String, onClick: () -> Unit) {
     Box(
         modifier = Modifier
-            .height(30.dp)
-            .clip(RoundedCornerShape(7.dp))
-            .background(CeVColors.SurfaceElevated)
-            .border(1.dp, CeVColors.Border, RoundedCornerShape(7.dp))
+            .height(34.dp)
+            .widthIn(min = 34.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(CeVColors.SurfaceCard)
+            .border(1.dp, CeVColors.BorderSubtle, RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 7.dp),
+            .padding(horizontal = 9.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -535,7 +562,7 @@ private fun QuickKeyChip(label: String, onClick: () -> Unit) {
             color = CeVColors.TextPrimary,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Medium,
-            fontSize = 9.5.sp,
+            fontSize = 10.sp,
         )
     }
 }
@@ -557,6 +584,11 @@ fun SystemImeBridgeBar(
      * Used by the Screen tab where the desktop frame already shows what is typed.
      */
     barVisible: Boolean = true,
+    /**
+     * When barVisible is false and compactEcho is true, show a razor-thin translucent
+     * live-echo pill only while text has been typed (zero chrome buttons).
+     */
+    compactEcho: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     var liveMode by remember { mutableStateOf(true) }
@@ -867,9 +899,45 @@ fun SystemImeBridgeBar(
     }
 
     if (!barVisible) {
-        // Hidden capture field only: no visible echo rectangle in the Screen tab.
-        Box(modifier = modifier.size(1.dp).alpha(0f)) {
-            CaptureField(Modifier.matchParentSize())
+        // Hidden capture field only: optionally show a thin live-echo pill while typing.
+        Box(modifier = modifier) {
+            Box(modifier = Modifier.size(1.dp).alpha(0f)) {
+                CaptureField(Modifier.matchParentSize())
+            }
+            if (compactEcho && liveText.text.isNotEmpty()) {
+                val peekScroll = rememberScrollState()
+                LaunchedEffect(liveText.text, liveText.cursor) {
+                    peekScroll.animateScrollTo(peekScroll.maxValue)
+                }
+                Row(
+                    modifier = Modifier
+                        .widthIn(max = 360.dp)
+                        .height(28.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xFF0C0A09).copy(alpha = 0.80f))
+                        .border(1.dp, CeVColors.AmberStroke.copy(alpha = 0.7f), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = displayEcho,
+                        color = if (liveText.desynced) CeVColors.TextSecondary else CeVColors.TextPrimary,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.5.sp,
+                        softWrap = false,
+                        modifier = Modifier.horizontalScroll(peekScroll),
+                    )
+                    if (isFocused && cursorVisible && !liveText.desynced) {
+                        Spacer(Modifier.width(2.dp))
+                        Box(
+                            modifier = Modifier
+                                .width(1.5.dp)
+                                .height(13.dp)
+                                .background(amberColor),
+                        )
+                    }
+                }
+            }
         }
         return
     }

@@ -21,6 +21,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -57,9 +58,14 @@ import com.fev.cev.data.StickyMods
 import com.fev.cev.data.WorkspaceInfo
 import com.fev.cev.nativecore.NativeCore
 import com.fev.cev.nativecore.EvdevKeys
+import com.fev.cev.nativecore.MouseBtn
 import com.fev.cev.nativecore.NiriActions
 import com.fev.cev.ui.components.DisplayKeyBridge
 import com.fev.cev.ui.components.LocalKeyBridge
+import com.fev.cev.ui.components.OptionDropdownRow
+import com.fev.cev.ui.components.OverlayQualityDropdown
+import com.fev.cev.ui.components.STREAM_PRESET_OPTIONS
+import com.fev.cev.ui.components.findStreamPreset
 import com.fev.cev.ui.theme.CeVColors
 import com.fev.cev.ui.theme.cevTextFieldColors
 import kotlinx.coroutines.CoroutineScope
@@ -85,10 +91,16 @@ object DisplayFrames {
     /** True while the host hardware video stream (H.264) is negotiated and running. */
     var streamActive by mutableStateOf(false)
     var streamError by mutableStateOf<String?>(null)
-    /** Negotiated stream profile (high/balanced/low) and host-side touch inject latency. */
-    var profile by mutableStateOf("high")
+    /** Negotiated stream profile/preset and host-side touch inject latency. */
+    var profile by mutableStateOf("auto")
+    var transport by mutableStateOf("tcp")
+    var codec by mutableStateOf("h264")
     var injectMs by mutableStateOf<Double?>(null)
     var queuedBytes by mutableStateOf(0)
+    var kernelOutq by mutableStateOf(0)
+    var capDrop by mutableStateOf(0)
+    var encDrop by mutableStateOf(0)
+    var isTailscale by mutableStateOf(false)
     /** True while the active view's Wayland input-method seat has a text field focused (cevd im_v2 watch). */
     var textFocus by mutableStateOf(false)
     /** Increments on every host focus event, including field-to-field jumps while already focused. */
@@ -118,7 +130,8 @@ object DisplayFrames {
         textEmpty = null
         remoteWorkspaces = emptyList()
         streamActive = false; streamError = null
-        injectMs = null; queuedBytes = 0; profile = "high"
+        injectMs = null; queuedBytes = 0; kernelOutq = 0; capDrop = 0; encDrop = 0
+        profile = "auto"; transport = "tcp"; codec = "h264"; isTailscale = false
         VideoStream.end()
     }
 
@@ -160,9 +173,15 @@ object DisplayFrames {
                     VideoStream.width = state["width"]?.jsonPrimitive?.intOrNull ?: 0
                     VideoStream.height = state["height"]?.jsonPrimitive?.intOrNull ?: 0
                     VideoStream.fps = state["fps"]?.jsonPrimitive?.intOrNull ?: 0
-                    state["profile"]?.jsonPrimitive?.contentOrNull?.let { profile = it }
+                    (state["preset"] ?: state["profile"])?.jsonPrimitive?.contentOrNull?.let { profile = it }
+                    state["transport"]?.jsonPrimitive?.contentOrNull?.let { transport = it }
+                    state["codec"]?.jsonPrimitive?.contentOrNull?.let {
+                        codec = it
+                        VideoStream.codecName = it
+                    }
+                    state["is_tailscale"]?.jsonPrimitive?.booleanOrNull?.let { isTailscale = it }
                     streamError = null
-                    status = "Stream ${VideoStream.fps} fps"
+                    status = "${presetShortLabel(profile)} ${VideoStream.fps}fps ${codec.uppercase(Locale.US)}/${transport.uppercase(Locale.US)}"
                     VideoStream.begin()
                 } else {
                     streamError = state["error"]?.jsonPrimitive?.contentOrNull
@@ -173,6 +192,13 @@ object DisplayFrames {
             "display_stats" -> {
                 state["inject_us"]?.jsonPrimitive?.longOrNull?.let { injectMs = it / 1000.0 }
                 queuedBytes = state["queued"]?.jsonPrimitive?.intOrNull ?: 0
+                kernelOutq = state["kernel_outq"]?.jsonPrimitive?.intOrNull ?: 0
+                capDrop = state["cap_drop"]?.jsonPrimitive?.intOrNull ?: 0
+                encDrop = state["enc_drop"]?.jsonPrimitive?.intOrNull ?: 0
+                state["transport"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }?.let { transport = it }
+                state["codec"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }?.let { codec = it }
+                state["preset"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }?.let { profile = it }
+                state["is_tailscale"]?.jsonPrimitive?.booleanOrNull?.let { isTailscale = it }
             }
             "display" -> {
                 pending = false
@@ -332,10 +358,29 @@ private fun WorkspaceChip(ws: WorkspaceInfo, onClick: () -> Unit) {
     }
 }
 
-/** Pick a stream profile from the phone's active transport (ignoring the Tailscale VPN). */
-private fun networkProfile(context: Context): String {
+private fun isUsbHost(host: String?): Boolean {
+    if (host.isNullOrBlank()) return false
+    val h = host.trim()
+    return h == "127.0.0.1" || h.equals("localhost", ignoreCase = true)
+}
+
+private fun isTailscaleHost(host: String?): Boolean {
+    if (host.isNullOrBlank()) return false
+    val parts = host.trim().split('.')
+    if (parts.size != 4) return false
+    val a = parts[0].toIntOrNull() ?: return false
+    val b = parts[1].toIntOrNull() ?: return false
+    return a == 100 && b in 64..127
+}
+
+private fun presetShortLabel(preset: String): String = findStreamPreset(preset).shortLabel
+
+/** Pick a stream preset from the user's choice or active transport (USB/Tailscale-aware). */
+private fun resolveClientPreset(context: Context, userPreset: String, hostAddress: String?): String {
+    if (userPreset != "auto" && userPreset.isNotBlank()) return userPreset
+    if (isUsbHost(hostAddress)) return "ultra"
     val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        ?: return "balanced"
+        ?: return if (isTailscaleHost(hostAddress)) "tailscale" else "balanced"
     var wifi = false
     var cellular = false
     for (net in cm.allNetworks) {
@@ -348,7 +393,9 @@ private fun networkProfile(context: Context): String {
         if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) cellular = true
     }
     return when {
-        wifi -> "high"
+        cellular && !wifi -> "low"
+        isTailscaleHost(hostAddress) -> "tailscale"
+        wifi -> "lan"
         cellular -> "low"
         else -> "balanced"
     }
@@ -381,7 +428,7 @@ private fun TelemetryBlock(rttMs: Double?, fps: Int, horizontal: Boolean = false
 }
 
 @Composable
-private fun InjectBadge(ms: Double?, queued: Int) {
+private fun InjectBadge(ms: Double?, queued: Int, drops: Int = 0) {
     if (ms == null) return
     val mono = MaterialTheme.typography.labelMedium.copy(
         fontFamily = FontFamily.Monospace,
@@ -389,8 +436,9 @@ private fun InjectBadge(ms: Double?, queued: Int) {
         fontWeight = FontWeight.Medium,
     )
     val q = if (queued > 1024) String.format(Locale.US, " \u00b7 q%.0fK", queued / 1024.0) else ""
+    val d = if (drops > 0) " \u00b7 d$drops" else ""
     Text(
-        String.format(Locale.US, "inj %.1fms", ms) + q,
+        String.format(Locale.US, "inj %.1fms", ms) + q + d,
         color = CeVColors.TextMuted,
         style = mono,
     )
@@ -435,13 +483,19 @@ private fun LiveFrame(
     onLocalZoom: (factor: Float, fx: Float, fy: Float) -> Unit,
     onLocalPan: (dx: Float, dy: Float) -> Unit,
     onActivity: () -> Unit,
-    /** Touchscreen-laptop gesture layer (Existing touch mode): long-press rclick, 2F wheel, swipe mode. */
+    /** Touchscreen-laptop gesture layer (Existing touch mode): long-press rclick, 2F wheel/pinch, 1F scroll/swipe toggles. */
     gestureLayer: Boolean = false,
+    relativePad: Boolean = false,
+    oneFingerScroll: Boolean = false,
     swipeMode: Boolean = false,
     onWheelBegin: (nx: Int, ny: Int) -> Unit = { _, _ -> },
     onWheel: (dyPx: Float) -> Unit = {},
     onRightClick: (nx: Int, ny: Int) -> Unit = { _, _ -> },
     onSwipe: (dx: Float, dy: Float) -> Unit = { _, _ -> },
+    onResetView: () -> Unit = {},
+    onPadMove: (dx: Float, dy: Float) -> Unit = { _, _ -> },
+    onPadClick: (fingers: Int) -> Unit = {},
+    onPadHold: (pressed: Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
@@ -462,11 +516,17 @@ private fun LiveFrame(
     val curLocalPan by rememberUpdatedState(onLocalPan)
     val curActivity by rememberUpdatedState(onActivity)
     val curGestureLayer by rememberUpdatedState(gestureLayer)
+    val curRelativePad by rememberUpdatedState(relativePad)
+    val curOneFingerScroll by rememberUpdatedState(oneFingerScroll)
     val curSwipeMode by rememberUpdatedState(swipeMode)
     val curWheelBegin by rememberUpdatedState(onWheelBegin)
     val curWheel by rememberUpdatedState(onWheel)
     val curRightClick by rememberUpdatedState(onRightClick)
     val curSwipe by rememberUpdatedState(onSwipe)
+    val curResetView by rememberUpdatedState(onResetView)
+    val curPadMove by rememberUpdatedState(onPadMove)
+    val curPadClick by rememberUpdatedState(onPadClick)
+    val curPadHold by rememberUpdatedState(onPadHold)
     val frameW = frame?.width ?: VideoStream.width.coerceAtLeast(1)
     val frameH = frame?.height ?: VideoStream.height.coerceAtLeast(1)
 
@@ -480,8 +540,8 @@ private fun LiveFrame(
                 translationY = panY
             }
             .border(1.dp, hairline)
-            .pointerInput(frameW, frameH, touchEnabled) {
-                if (!touchEnabled) return@pointerInput
+            .pointerInput(frameW, frameH, touchEnabled, relativePad) {
+                if (!touchEnabled && !relativePad) return@pointerInput
                 val slots = mutableMapOf<Int, Int>() // Compose pointer id -> MT slot
                 fun normX(x: Float): Int = ((x / size.width) * 65535f).toInt().coerceIn(0, 65535)
                 fun normY(y: Float): Int = ((y / size.height) * 65535f).toInt().coerceIn(0, 65535)
@@ -516,11 +576,20 @@ private fun LiveFrame(
                 var prevSpan = 0f
                 // Gesture-layer state (touchscreen-laptop model, Existing touch mode only)
                 val touchSlopPx = viewConfiguration.touchSlop
-                val swipeSlopPx = 24.dp.toPx()
+                val swipeSlopPx = 28.dp.toPx()
                 var longPressJob: Job? = null
                 var longPressFired = false
                 var swipeFired = false
-                var twoFingerScrolling = false
+                var oneFingerScrollActive = false
+                var padMoved = false
+                var padDoubleTapDrag = false
+                var lastTapUpAt = 0L
+                var lastPadPos = Offset.Zero
+                var twoFingerMode = 0 // 0=none, 1=undecided, 2=scroll, 3=pinch
+                var twoFingerStartCentroid = Offset.Zero
+                var twoFingerStartSpan = 0f
+                var twoFingerPrevCentroid = Offset.Zero
+                var twoFingerPrevSpan = 0f
                 var downPos = Offset.Zero
                 var scrollLastY = 0f
                 var scrollLastT = 0L
@@ -534,7 +603,8 @@ private fun LiveFrame(
                             if (curViewMode && pressed.size >= 2) {
                                 // VIEW mode: local pinch/pan; cancel any forwarded contacts.
                                 longPressJob?.cancel(); longPressJob = null
-                                twoFingerScrolling = false
+                                twoFingerMode = 0
+                                oneFingerScrollActive = false
                                 if (slots.isNotEmpty()) {
                                     for ((_, slot) in slots) curTouch(3, slot, 0, 0)
                                     slots.clear()
@@ -561,53 +631,87 @@ private fun LiveFrame(
                             prevCentroid = null
                             prevSpan = 0f
 
-                            if (curGestureLayer) {
+                            if (curGestureLayer || curRelativePad) {
                                 val now = android.os.SystemClock.uptimeMillis()
                                 val justDown = event.changes.filter { it.pressed && !it.previousPressed }
                                 if (justDown.isNotEmpty()) touchGen++
 
-                                if (twoFingerScrolling) {
+                                // 2 fingers: adaptive pinch-to-zoom/pan OR smooth scroll (2F tap = right-click in PAD, reset zoom in TOUCH)
+                                if (pressed.size >= 2 || twoFingerMode != 0) {
                                     if (pressed.isEmpty()) {
-                                        twoFingerScrolling = false
-                                        val v = scrollVel
-                                        if (abs(v) > 0.04f) {
-                                            val gen = touchGen
-                                            scope.launch {
-                                                var vel = v
-                                                var steps = 0
-                                                while (abs(vel) > 0.02f && steps < 24 && gen == touchGen) {
-                                                    delay(16)
-                                                    curWheel(vel * 16f)
-                                                    vel *= 0.90f
-                                                    steps++
+                                        if (twoFingerMode == 1) {
+                                            if (curRelativePad) {
+                                                curPadClick(2)
+                                                curActivity()
+                                            } else if (curScale > 1.02f) {
+                                                curResetView()
+                                                curActivity()
+                                            }
+                                        } else if (twoFingerMode == 2) {
+                                            val v = scrollVel
+                                            if (abs(v) > 0.04f) {
+                                                val gen = touchGen
+                                                scope.launch {
+                                                    var vel = v
+                                                    var steps = 0
+                                                    while (abs(vel) > 0.02f && steps < 24 && gen == touchGen) {
+                                                        delay(16)
+                                                        curWheel(vel * 16f)
+                                                        vel *= 0.90f
+                                                        steps++
+                                                    }
                                                 }
                                             }
                                         }
-                                    } else {
-                                        val c = centroidOf(pressed)
-                                        val dy = c.y - scrollLastY
-                                        val dt = (now - scrollLastT).coerceAtLeast(1L)
-                                        scrollLastY = c.y
-                                        scrollLastT = now
-                                        if (dy != 0f) {
-                                            curWheel(dy)
-                                            scrollVel = dy / dt.toFloat()
+                                        twoFingerMode = 0
+                                    } else if (pressed.size >= 2) {
+                                        val p0 = pressed[0].position
+                                        val p1 = pressed[1].position
+                                        val c = Offset((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f)
+                                        val span = hypot((p1.x - p0.x).toDouble(), (p1.y - p0.y).toDouble()).toFloat()
+                                        if (twoFingerMode == 0) {
+                                            longPressJob?.cancel(); longPressJob = null
+                                            oneFingerScrollActive = false
+                                            cancelContacts()
+                                            twoFingerMode = 1
+                                            twoFingerStartCentroid = c
+                                            twoFingerStartSpan = span
+                                            twoFingerPrevCentroid = c
+                                            twoFingerPrevSpan = span
+                                            scrollVel = 0f
+                                        } else if (twoFingerMode == 1) {
+                                            val dSpan = abs(span - twoFingerStartSpan)
+                                            val dY = abs(c.y - twoFingerStartCentroid.y)
+                                            if (dSpan > touchSlopPx * 1.5f) {
+                                                twoFingerMode = 3 // pinch
+                                            } else if (dY > touchSlopPx) {
+                                                twoFingerMode = 2 // scroll
+                                                scrollLastY = c.y
+                                                scrollLastT = now
+                                                curWheelBegin(normX(c.x), normY(c.y))
+                                            }
                                         }
+                                        if (twoFingerMode == 3) {
+                                            val dc = c - twoFingerPrevCentroid
+                                            val factor = if (twoFingerPrevSpan > 1f && span > 1f) span / twoFingerPrevSpan else 1f
+                                            val fx = curCenter.x + curScale * (c.x - size.width / 2f) + curPanX
+                                            val fy = curCenter.y + curScale * (c.y - size.height / 2f) + curPanY
+                                            if (factor != 1f) curLocalZoom(factor, fx, fy)
+                                            if (dc.x != 0f || dc.y != 0f) curLocalPan(dc.x * curScale, dc.y * curScale)
+                                            curActivity()
+                                        } else if (twoFingerMode == 2) {
+                                            val dy = c.y - scrollLastY
+                                            val dt = (now - scrollLastT).coerceAtLeast(1L)
+                                            scrollLastY = c.y
+                                            scrollLastT = now
+                                            if (dy != 0f) {
+                                                curWheel(dy)
+                                                scrollVel = dy / dt.toFloat()
+                                            }
+                                        }
+                                        twoFingerPrevCentroid = c
+                                        twoFingerPrevSpan = span
                                     }
-                                    for (ch in event.changes) ch.consume()
-                                    continue
-                                }
-
-                                if (pressed.size >= 2) {
-                                    // Two fingers down: cancel the raw contacts and scroll with the wheel.
-                                    longPressJob?.cancel(); longPressJob = null
-                                    cancelContacts()
-                                    val c = centroidOf(pressed)
-                                    twoFingerScrolling = true
-                                    scrollLastY = c.y
-                                    scrollLastT = now
-                                    scrollVel = 0f
-                                    curWheelBegin(normX(c.x), normY(c.y))
                                     for (ch in event.changes) ch.consume()
                                     continue
                                 }
@@ -617,27 +721,60 @@ private fun LiveFrame(
                                     val pid = ch.id.value.toInt()
                                     if (ch.pressed && !ch.previousPressed && pressed.size == 1) {
                                         downPos = ch.position
+                                        lastPadPos = ch.position
+                                        padMoved = false
                                         longPressFired = false
                                         swipeFired = false
+                                        oneFingerScrollActive = false
+                                        scrollLastY = ch.position.y
+                                        scrollLastT = now
+                                        scrollVel = 0f
                                         rippleAt = ch.position
                                         scope.launch { ripple.snapTo(0f); ripple.animateTo(1f, tween(240)) }
                                         curActivity()
-                                        curTap(ch.position)
-                                        send(0, slotFor(pid), ch.position)
-                                        longPressJob?.cancel()
-                                        longPressJob = scope.launch {
-                                            delay(500)
-                                            if (!longPressFired && !swipeFired && !twoFingerScrolling &&
-                                                slots.size == 1 && curGestureLayer
-                                            ) {
-                                                longPressFired = true
-                                                cancelContacts()
-                                                curRightClick(normX(downPos.x), normY(downPos.y))
-                                                curActivity()
+                                        if (curRelativePad) {
+                                            if (!curOneFingerScroll && !curSwipeMode && now - lastTapUpAt < 260L) {
+                                                padDoubleTapDrag = true
+                                                curPadHold(true)
+                                            } else {
+                                                padDoubleTapDrag = false
+                                            }
+                                        } else {
+                                            curTap(ch.position)
+                                            if (!curOneFingerScroll) {
+                                                send(0, slotFor(pid), ch.position)
+                                                longPressJob?.cancel()
+                                                longPressJob = scope.launch {
+                                                    delay(500)
+                                                    if (!longPressFired && !swipeFired && twoFingerMode == 0 &&
+                                                        slots.size == 1 && curGestureLayer && !curOneFingerScroll
+                                                    ) {
+                                                        longPressFired = true
+                                                        cancelContacts()
+                                                        curRightClick(normX(downPos.x), normY(downPos.y))
+                                                        curActivity()
+                                                    }
+                                                }
                                             }
                                         }
                                     } else if (ch.pressed && ch.previousPressed) {
-                                        if (curSwipeMode) {
+                                        if (curOneFingerScroll) {
+                                            if (!oneFingerScrollActive && abs(ch.position.y - downPos.y) > touchSlopPx) {
+                                                oneFingerScrollActive = true
+                                                scrollLastY = ch.position.y
+                                                scrollLastT = now
+                                                curWheelBegin(normX(downPos.x), normY(downPos.y))
+                                            } else if (oneFingerScrollActive) {
+                                                val dy = ch.position.y - scrollLastY
+                                                val dt = (now - scrollLastT).coerceAtLeast(1L)
+                                                scrollLastY = ch.position.y
+                                                scrollLastT = now
+                                                if (dy != 0f) {
+                                                    curWheel(dy)
+                                                    scrollVel = dy / dt.toFloat()
+                                                }
+                                            }
+                                        } else if (curSwipeMode) {
                                             val dx = ch.position.x - downPos.x
                                             val dy = ch.position.y - downPos.y
                                             if (!swipeFired && !longPressFired &&
@@ -649,23 +786,65 @@ private fun LiveFrame(
                                                 curSwipe(dx, dy)
                                                 curActivity()
                                             }
-                                        } else if (!longPressFired) {
-                                            if (slots.containsKey(pid)) {
-                                                if ((ch.position - downPos).getDistance() > touchSlopPx) {
-                                                    longPressJob?.cancel(); longPressJob = null
-                                                }
-                                                if (ch.position != ch.previousPosition) {
-                                                    // Moves do not bump activity state: no recomposition per finger move.
-                                                    send(1, slotFor(pid), ch.position)
-                                                }
+                                        } else if (curRelativePad) {
+                                            if (!padMoved && (ch.position - downPos).getDistance() > touchSlopPx) {
+                                                padMoved = true
+                                            }
+                                            if ((padMoved || padDoubleTapDrag) && ch.position != lastPadPos) {
+                                                curPadMove(ch.position.x - lastPadPos.x, ch.position.y - lastPadPos.y)
+                                            }
+                                            lastPadPos = ch.position
+                                        } else if (!longPressFired && slots.containsKey(pid)) {
+                                            if ((ch.position - downPos).getDistance() > touchSlopPx) {
+                                                longPressJob?.cancel(); longPressJob = null
+                                            }
+                                            if (ch.position != ch.previousPosition) {
+                                                // Moves do not bump activity state: no recomposition per finger move.
+                                                send(1, slotFor(pid), ch.position)
                                             }
                                         }
                                     } else if (!ch.pressed && ch.previousPressed) {
                                         longPressJob?.cancel(); longPressJob = null
-                                        val slot = slots.remove(pid)
-                                        if (slot != null && !longPressFired && !swipeFired) {
-                                            send(2, slot, ch.position)
+                                        if (curOneFingerScroll) {
+                                            if (!oneFingerScrollActive) {
+                                                if (curRelativePad) curPadClick(1)
+                                                else {
+                                                    send(0, 0, ch.position)
+                                                    send(2, 0, ch.position)
+                                                }
+                                                curActivity()
+                                            } else {
+                                                val v = scrollVel
+                                                if (abs(v) > 0.04f) {
+                                                    val gen = touchGen
+                                                    scope.launch {
+                                                        var vel = v
+                                                        var steps = 0
+                                                        while (abs(vel) > 0.02f && steps < 24 && gen == touchGen) {
+                                                            delay(16)
+                                                            curWheel(vel * 16f)
+                                                            vel *= 0.90f
+                                                            steps++
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            oneFingerScrollActive = false
+                                        } else if (curRelativePad) {
+                                            if (padDoubleTapDrag) {
+                                                curPadHold(false)
+                                                padDoubleTapDrag = false
+                                            } else if (!padMoved && !swipeFired) {
+                                                curPadClick(1)
+                                                lastTapUpAt = now
+                                            }
                                             curActivity()
+                                        } else {
+                                            val slot = slots.remove(pid)
+                                            if (slot != null && !longPressFired && !swipeFired) {
+                                                send(2, slot, ch.position)
+                                                curActivity()
+                                            }
                                         }
                                     }
                                 }
@@ -781,12 +960,8 @@ private fun EmptyState(
             textAlign = TextAlign.Center,
         )
         if (connected) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                DeckButton("EXISTING", onStartExisting, Modifier.weight(1f))
-                DeckButton("REMOTE", onStartRemote, Modifier.weight(1f))
-            }
             Text(
-                "Existing mirrors your logged-in desktop. Remote starts a separate nested compositor.",
+                "Use EXISTING to mirror your logged-in desktop, or REMOTE for a separate nested session.",
                 color = CeVColors.TextMuted,
                 style = MaterialTheme.typography.bodySmall,
                 textAlign = TextAlign.Center,
@@ -829,6 +1004,7 @@ private fun DesktopViewer(
 ) {
     val animatorsEnabled = remember { android.animation.ValueAnimator.areAnimatorsEnabled() }
     val sink = remember { DisplaySink() }
+    val padSink: PointerSink = if (mode == "existing") LocalSink else sink
     // The physical desktop shares the trackpad's uinput keyboard; virtual
     // keyboards may not trigger compositor shortcuts. Keep those for Remote.
     val keyBridge = if (mode == "existing") LocalKeyBridge else DisplayKeyBridge
@@ -837,14 +1013,15 @@ private fun DesktopViewer(
 
     // Option C landscape state
     var viewToggle by remember { mutableStateOf(false) }
-    // NIRI/WM swipe mode: 1F swipes focus columns/workspaces (trackpad parity) instead of raw touch.
+    var oneFingerScroll by remember { mutableStateOf(false) }
     var niriSwipeMode by remember { mutableStateOf(false) }
-    // true = frame is the touchscreen; false = trackpad panel on the left + edge rail
-    var touchMode by rememberSaveable { mutableStateOf(true) }
+    // Touch mode is archived: code kept intact, hidden from UI, PAD mode is default.
+    val archiveTouchMode = true
+    var touchMode by rememberSaveable { mutableStateOf(!archiveTouchMode) }
     // Touch injection targets the physical Wayland desktop only; Remote keeps the pad.
-    val touchActive = touchMode && mode == "existing"
+    val touchActive = !archiveTouchMode && touchMode && mode == "existing"
     val padShown = !touchActive && mode != null
-    var hudHidden by remember { mutableStateOf(false) }
+    var hudHidden by remember { mutableStateOf(fullscreen && mode != null) }
     var hudAwake by remember { mutableStateOf(true) }
     var activityTick by remember { mutableIntStateOf(0) }
     var scale by remember { mutableFloatStateOf(1f) }
@@ -855,20 +1032,30 @@ private fun DesktopViewer(
     // Live IME opened optimistically by a tap on a still-focused field; closed if focus is lost.
     val typing = remember(mode) { TypingViewport() }
     var focusAnchor by remember(mode) { mutableStateOf<TypingViewport.Point?>(null) }
+    var typingZoomOverride by remember(mode) { mutableStateOf<Float?>(null) }
     var viewportTick by remember { mutableIntStateOf(0) }
     var manualRevision by remember { mutableIntStateOf(0) }
     // Bumped to re-show the system keyboard when the bar is visible but the keyboard was dismissed.
     var imeShowTick by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(mode) {
+        oneFingerScroll = false
         niriSwipeMode = false
     }
 
-    LaunchedEffect(activityTick, hudHidden) {
+    LaunchedEffect(fullscreen, mode) {
+        hudHidden = fullscreen && mode != null
+    }
+
+    LaunchedEffect(activityTick, hudHidden, fullscreen, mode) {
         if (hudHidden) return@LaunchedEffect
         hudAwake = true
         delay(2500)
         hudAwake = false
+        if (fullscreen && mode != null) {
+            delay(1000)
+            hudHidden = true
+        }
     }
     val chromeAlpha = if (!animatorsEnabled || hudAwake) 0.94f else 0.34f
 
@@ -885,19 +1072,21 @@ private fun DesktopViewer(
         val hi = Math.round(wheelRem.floatValue)
         if (hi != 0) {
             wheelRem.floatValue -= hi
-            sink.scroll(0, hi)
+            padSink.scroll(0, hi)
         }
     }
 
     fun fireSwipe(dx: Float, dy: Float) {
         if (settings.hapticsEnabled) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         if (abs(dx) > abs(dy)) {
+            // Tablet-style drag: swipe right reveals left column; swipe left reveals right column.
             NativeCore.sendNiriAction(
                 if (dx > 0) NiriActions.FOCUS_COLUMN_LEFT else NiriActions.FOCUS_COLUMN_RIGHT, 0, "",
             )
         } else {
+            // Tablet-style drag: swipe up reveals workspace below; swipe down reveals workspace above.
             NativeCore.sendNiriAction(
-                if (dy < 0) NiriActions.FOCUS_WORKSPACE_UP else NiriActions.FOCUS_WORKSPACE_DOWN, 0, "",
+                if (dy < 0) NiriActions.FOCUS_WORKSPACE_DOWN else NiriActions.FOCUS_WORKSPACE_UP, 0, "",
             )
         }
         activityTick++
@@ -1051,8 +1240,17 @@ private fun DesktopViewer(
                 if (typing.content(it, android.os.SystemClock.elapsedRealtime())) viewportTick++
             }
         }
-        val wantAutoZoom = landscape && DisplayFrames.textFocus && imeOpen && !typing.suppressed && focusAnchor != null
-        LaunchedEffect(wantAutoZoom, DisplayFrames.textFocusSerial, viewportTick) {
+        val activeTypingAnchor = focusAnchor ?: (
+            if (typingZoomOverride != null) {
+                lastTap?.let { TypingViewport.Point(it.x, it.y) }
+                    ?: TypingViewport.Point(fitWpx / 2f, fitHpx / 2f)
+            } else null
+            )
+        val wantAutoZoom = landscape && imeOpen && (
+            (DisplayFrames.textFocus && !typing.suppressed && focusAnchor != null) ||
+                (typingZoomOverride != null && activeTypingAnchor != null)
+            )
+        LaunchedEffect(wantAutoZoom, DisplayFrames.textFocusSerial, viewportTick, typingZoomOverride) {
             if (wantAutoZoom) {
                 var previousInset = -1f
                 var stable = 0
@@ -1065,7 +1263,9 @@ private fun DesktopViewer(
                     }
                     delay(32); waited += 32
                 }
-                val target = focusAnchor?.let { typingTarget(it, containerW, containerH, fitWpx, fitHpx, imePxRef.floatValue) } ?: return@LaunchedEffect
+                val target = activeTypingAnchor?.let {
+                    typingTarget(it, containerW, containerH, fitWpx, fitHpx, imePxRef.floatValue, preferredScale = typingZoomOverride)
+                } ?: return@LaunchedEffect
                 typing.begin(TypingViewport.View(scale, panX, panY))
                 autoZoomed = true
                 val s0 = scale; val x0 = panX; val y0 = panY
@@ -1116,11 +1316,29 @@ private fun DesktopViewer(
                             onLocalPan = { dx, dy -> manualRevision++; panBy(dx, dy); activityTick++ },
                             onActivity = { activityTick++ },
                             gestureLayer = touchActive,
+                            relativePad = padShown,
+                            oneFingerScroll = oneFingerScroll,
                             swipeMode = niriSwipeMode,
-                            onWheelBegin = { nx, ny -> NativeCore.sendMacro("cev.display.move-to:$nx,$ny") },
+                            onWheelBegin = { nx, ny -> if (mode != "existing") NativeCore.sendMacro("cev.display.move-to:$nx,$ny") },
                             onWheel = { dy -> wheelBy(dy) },
                             onRightClick = { nx, ny -> NativeCore.sendMacro("cev.display.rclick:$nx,$ny") },
                             onSwipe = { dx, dy -> fireSwipe(dx, dy) },
+                            onResetView = { resetView(); autoZoomed = false },
+                            onPadMove = { dx, dy ->
+                                val q4 = 16f * settings.pointerSensitivity * 1.4f
+                                padSink.mouseDelta(Math.round(dx * q4), Math.round(dy * q4))
+                            },
+                            onPadClick = { fingers ->
+                                val btn = if (fingers >= 2) MouseBtn.RIGHT else MouseBtn.LEFT
+                                if (settings.hapticsEnabled) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                padSink.mouseButton(btn, true)
+                                padSink.mouseButton(btn, false)
+                                onLiveTextChange(liveText.markDesynced())
+                            },
+                            onPadHold = { pressed ->
+                                padSink.mouseButton(MouseBtn.LEFT, pressed)
+                                if (pressed) onLiveTextChange(liveText.markDesynced())
+                            },
                         )
                     }
                 } else {
@@ -1132,46 +1350,8 @@ private fun DesktopViewer(
                     )
                 }
 
-                // 2. Pad mode: trackpad panel docked left + edge scroll rail on the far right
-                if (padShown) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.CenterStart)
-                            .fillMaxHeight()
-                            .width(padPanelWidth),
-                    ) {
-                        TrackpadScreen(
-                            couch = if (mode == "existing") couch else null,
-                            settings = settings,
-                            onUpdateSettings = onUpdateSettings,
-                            mods = mods,
-                            onModsChange = onModsChange,
-                            liveText = liveText,
-                            onLiveTextChange = onLiveTextChange,
-                            onDesktopPointerClick = { onLiveTextChange(liveText.markDesynced()) },
-                            imeVisible = imeVisible,
-                            onToggleIme = onToggleIme,
-                            isForeground = isForeground,
-                            isConnected = isConnected,
-                            idleDisconnected = idleDisconnected,
-                            compositorLabel = compositorLabel,
-                            isHyprland = isHyprland,
-                            desktop = true,
-                            sink = sink,
-                            keyBridge = keyBridge,
-                            stackedLayout = true,
-                        )
-                    }
-                    EdgeScrollRail(
-                        sink = sink,
-                        settings = settings,
-                        modifier = Modifier
-                            .align(Alignment.CenterEnd)
-                            .fillMaxHeight()
-                            .width(30.dp),
-                    )
-                } else {
-                    // 2b. Touch mode: Option C overlay chrome (no trackpad surface)
+                // 2. Unified zero-obstruction overlay chrome + 20:9 margin rails (TOUCH and PAD)
+                if (mode != null) {
                     TrackpadScreen(
                         couch = if (mode == "existing") couch else null,
                         settings = settings,
@@ -1189,49 +1369,164 @@ private fun DesktopViewer(
                         compositorLabel = compositorLabel,
                         isHyprland = isHyprland,
                         desktop = true,
-                        sink = sink,
+                        sink = padSink,
                         keyBridge = keyBridge,
                         stackedLayout = true,
                         overlay = true,
                         chromeVisible = !hudHidden,
                         chromeAlpha = chromeAlpha,
-                        chromeTopInset = 58.dp,
+                        chromeTopInset = 48.dp,
                         imeShowTick = imeShowTick,
+                        imeZoomLabel = when (typingZoomOverride) {
+                            1.0f -> "1×"
+                            2.0f -> "2×"
+                            else -> "1.5×"
+                        },
+                        onCycleImeZoom = {
+                            typingZoomOverride = when (typingZoomOverride) {
+                                null, 1.5f -> 2.0f
+                                2.0f -> 1.0f
+                                else -> 1.5f
+                            }
+                            viewportTick++
+                        },
                         onImeInputKey = { code, mask ->
                             if (code == EvdevKeys.ENTER) typing.enter(android.os.SystemClock.elapsedRealtime(), mask == 0)
                             else typing.edit()
                         },
                         onOverlayActivity = { activityTick++ },
                     )
+                    if (fullscreen && !imeVisible) {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.CenterStart)
+                                .padding(start = 5.dp)
+                                .graphicsLayer(alpha = if (hudHidden) 0.55f else chromeAlpha)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color.Black.copy(alpha = 0.65f))
+                                .border(1.dp, CeVColors.Border, RoundedCornerShape(10.dp))
+                                .padding(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            DeckButton(
+                                label = "1F SCR",
+                                onClick = {
+                                    oneFingerScroll = !oneFingerScroll
+                                    if (oneFingerScroll) niriSwipeMode = false
+                                    activityTick++
+                                },
+                                height = 28.dp,
+                                width = 52.dp,
+                                active = oneFingerScroll,
+                                compact = true,
+                            )
+                            DeckButton(
+                                label = compositorLabel,
+                                onClick = {
+                                    niriSwipeMode = !niriSwipeMode
+                                    if (niriSwipeMode) oneFingerScroll = false
+                                    activityTick++
+                                },
+                                height = 28.dp,
+                                width = 52.dp,
+                                active = niriSwipeMode,
+                                compact = true,
+                            )
+                            DeckButton(
+                                label = "OVW",
+                                onClick = {
+                                    if (settings.hapticsEnabled) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                    NativeCore.sendNiriAction(NiriActions.TOGGLE_OVERVIEW, 0, "")
+                                    activityTick++
+                                },
+                                height = 28.dp,
+                                width = 52.dp,
+                                compact = true,
+                            )
+                            if (!archiveTouchMode && mode == "existing") {
+                                DeckButton(
+                                    label = if (touchMode) "PAD" else "TOUCH",
+                                    onClick = { touchMode = !touchMode; activityTick++ },
+                                    height = 28.dp,
+                                    width = 52.dp,
+                                    active = !touchMode,
+                                    compact = true,
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // 3. Top HUD islands (all hidden while the live IME is on)
                 if (imeVisible) {
                     // Live IME owns the chrome: only the keyboard keys + IME bar remain.
                 } else if (hudHidden) {
+                    // Top-center pull-down handle (tap or drag down reveals the HUD)
                     Box(
                         modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(top = 8.dp, end = 8.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Color.Black.copy(alpha = 0.45f))
-                            .clickable { NativeCore.notifyUserActivity(); hudHidden = false; activityTick++ }
-                            .padding(horizontal = 7.dp, vertical = 4.dp),
+                            .align(Alignment.TopCenter)
+                            .width(140.dp)
+                            .height(28.dp)
+                            .pointerInput(Unit) {
+                                val pullPx = 14.dp.toPx()
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val startY = down.position.y
+                                    var pulled = false
+                                    while (true) {
+                                        val ev = awaitPointerEvent()
+                                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!ch.pressed) {
+                                            if (!pulled && (ch.position - down.position).getDistance() < 12.dp.toPx()) {
+                                                NativeCore.notifyUserActivity()
+                                                hudHidden = false
+                                                activityTick++
+                                            }
+                                            break
+                                        }
+                                        if (!pulled && ch.position.y - startY > pullPx) {
+                                            pulled = true
+                                            NativeCore.notifyUserActivity()
+                                            hudHidden = false
+                                            activityTick++
+                                        }
+                                    }
+                                }
+                            },
+                        contentAlignment = Alignment.TopCenter,
                     ) {
-                        Text(
-                            "HUD",
-                            color = CeVColors.TextSecondary,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 9.sp,
+                        Box(
+                            modifier = Modifier
+                                .padding(top = 6.dp)
+                                .width(38.dp)
+                                .height(4.dp)
+                                .clip(CircleShape)
+                                .background(CeVColors.TextSecondary.copy(alpha = 0.45f)),
                         )
+                    }
+                    if (scale > 1.02f) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 8.dp, end = 8.dp),
+                        ) {
+                            DeckButton(
+                                label = String.format(Locale.US, "%.1f\u00d7", scale),
+                                onClick = { resetView(); autoZoomed = false; activityTick++ },
+                                height = 28.dp,
+                                width = 44.dp,
+                                active = true,
+                                compact = true,
+                            )
+                        }
                     }
                 } else {
                     // Left island: mode + telemetry
                     Column(
                         modifier = Modifier
                             .align(Alignment.TopStart)
-                            .padding(start = if (padShown) padPanelWidth + 8.dp else 8.dp, top = 8.dp),
+                            .padding(start = 8.dp, top = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Row(
@@ -1249,7 +1544,25 @@ private fun DesktopViewer(
                                 if (VideoStream.active) VideoStream.decodedFps else DisplayFrames.fps,
                                 horizontal = true,
                             )
-                            InjectBadge(DisplayFrames.injectMs, DisplayFrames.queuedBytes)
+                            InjectBadge(
+                                DisplayFrames.injectMs,
+                                DisplayFrames.queuedBytes,
+                                DisplayFrames.capDrop + DisplayFrames.encDrop + VideoStream.droppedFrames,
+                            )
+                            OverlayQualityDropdown(
+                                selectedPreset = settings.streamPreset,
+                                activePreset = DisplayFrames.profile,
+                                selectedTransport = settings.streamTransport,
+                                onSelectPreset = {
+                                    onUpdateSettings(settings.copy(streamPreset = it))
+                                    activityTick++
+                                },
+                                onSelectTransport = {
+                                    onUpdateSettings(settings.copy(streamTransport = it))
+                                    activityTick++
+                                },
+                                onMenuVisibilityChange = { if (it) activityTick++ },
+                            )
                         }
                         // Left island: workspace numbers
                         if (shownWorkspaces.isNotEmpty()) {
@@ -1288,7 +1601,7 @@ private fun DesktopViewer(
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .padding(end = if (padShown) 38.dp else 8.dp, top = 8.dp)
+                            .padding(end = 8.dp, top = 8.dp)
                             .graphicsLayer(alpha = chromeAlpha)
                             .clip(RoundedCornerShape(9.dp))
                             .background(Color.Black.copy(alpha = 0.55f))
@@ -1296,17 +1609,7 @@ private fun DesktopViewer(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        if (mode == "existing" && touchActive) {
-                            DeckButton(
-                                label = compositorLabel,
-                                onClick = { niriSwipeMode = !niriSwipeMode; activityTick++ },
-                                height = 28.dp,
-                                width = 46.dp,
-                                active = niriSwipeMode,
-                                compact = true,
-                            )
-                        }
-                        if (mode == "existing") {
+                        if (!archiveTouchMode && mode == "existing") {
                             DeckButton(
                                 label = if (touchMode) "TOUCH" else "PAD",
                                 onClick = { touchMode = !touchMode; activityTick++ },
@@ -1326,37 +1629,19 @@ private fun DesktopViewer(
                                 compact = true,
                             )
                         }
-                        DeckButton(
-                            label = if (viewToggle) "VIEW" else "INTERACT",
-                            onClick = { viewToggle = !viewToggle; activityTick++ },
-                            height = 28.dp,
-                            width = 70.dp,
-                            active = viewToggle,
-                            compact = true,
-                        )
+                        if (!touchActive) {
+                            DeckButton(
+                                label = if (viewToggle) "VIEW" else "INTERACT",
+                                onClick = { viewToggle = !viewToggle; activityTick++ },
+                                height = 28.dp,
+                                width = 70.dp,
+                                active = viewToggle,
+                                compact = true,
+                            )
+                        }
                         DeckButton("HIDE", { hudHidden = true }, height = 28.dp, width = 42.dp, compact = true)
                         DeckButton("END", onEnd, height = 28.dp, width = 40.dp, compact = true)
                         DeckButton("EXIT", onExit, height = 28.dp, width = 40.dp, active = true, compact = true)
-                    }
-                    if (niriSwipeMode && touchActive) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.CenterEnd)
-                                .padding(end = 48.dp)
-                                .graphicsLayer(alpha = chromeAlpha)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(Color.Black.copy(alpha = 0.6f))
-                                .border(1.dp, CeVColors.AmberStroke, RoundedCornerShape(6.dp))
-                                .padding(horizontal = 6.dp, vertical = 3.dp),
-                        ) {
-                            Text(
-                                "$compositorLabel SWIPE \u00b7 1F L/R/U/D",
-                                color = CeVColors.Amber,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 8.sp,
-                            )
-                        }
                     }
                 }
             }
@@ -1375,7 +1660,7 @@ private fun DesktopViewer(
                     )
                 }
             }
-            if (mode == "existing") {
+            if (!archiveTouchMode && mode == "existing") {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -1593,6 +1878,7 @@ fun DisplayScreen(
     compositorLabel: String = "NIRI",
     isHyprland: Boolean = false,
     workspaces: List<WorkspaceInfo> = emptyList(),
+    hostAddress: String? = null,
 ) {
     var mode by remember { mutableStateOf<String?>(null) }
     var keysOpen by remember { mutableStateOf(false) }
@@ -1606,13 +1892,33 @@ fun DisplayScreen(
         }
     }
     val appContext = LocalContext.current.applicationContext
-    LaunchedEffect(mode, connected) {
+    var codecFallbackH264 by remember(mode, settings.streamCodec) { mutableStateOf(false) }
+    DisposableEffect(mode, settings.streamCodec) {
+        VideoStream.onCodecError = { failedCodec ->
+            if (failedCodec == 1 && settings.streamCodec == "auto") {
+                codecFallbackH264 = true
+            }
+        }
+        onDispose { VideoStream.onCodecError = null }
+    }
+    LaunchedEffect(
+        mode,
+        connected,
+        settings.streamPreset,
+        settings.streamTransport,
+        settings.streamCodec,
+        codecFallbackH264,
+        hostAddress,
+    ) {
         DisplayFrames.sessionActive = connected && mode != null
         if (mode != null && connected) {
-            val profile = networkProfile(appContext)
+            val profile = resolveClientPreset(appContext, settings.streamPreset, hostAddress)
+            val transport = if (isUsbHost(hostAddress)) "tcp" else settings.streamTransport.ifBlank { "auto" }
+            val codec = if (codecFallbackH264) "h264" else settings.streamCodec.ifBlank { "auto" }
             DisplayFrames.profile = profile
-            DisplayFrames.request(
-                "cev.display.stream:${if (mode == "remote") "remote" else "existing"}:$profile"
+            // Force-send on live preset/transport/codec switches even if a prior request was pending.
+            NativeCore.nativeSendMacro(
+                "cev.display.stream:${if (mode == "remote") "remote" else "existing"}:$profile:$transport:$codec"
             )
             var waited = 0
             while (waited < 2500 && connected && mode != null &&
@@ -1626,11 +1932,11 @@ fun DisplayScreen(
             if (!DisplayFrames.streamActive) {
                 DisplayFrames.request(if (mode == "remote") "cev.display.video" else "cev.display.video-existing")
             }
-            // JPEG fallback poll: slower on mobile links, and back off when the stream errored
+            // JPEG fallback poll: slower on mobile/Tailscale links, and back off when the stream errored
             // so a failed stream never floods the phone's radio.
             val base = when (DisplayFrames.profile) {
                 "low" -> 500L
-                "balanced" -> 250L
+                "tailscale", "balanced" -> 250L
                 else -> 100L
             }
             delay(if (DisplayFrames.streamError != null) 1000L else base)
@@ -1703,6 +2009,125 @@ fun DisplayScreen(
         return
     }
 
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    if (isLandscape) {
+        Row(
+            modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(0.62f)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color.Black)
+                    .border(1.dp, CeVColors.Border, RoundedCornerShape(14.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                val frame = DisplayFrames.bitmap
+                if (frame != null || VideoStream.active) {
+                    val vw = frame?.width ?: VideoStream.width
+                    val vh = frame?.height ?: VideoStream.height
+                    val aspect = if (vw > 0 && vh > 0) vw.toFloat() / vh else (16f / 9f)
+                    BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        val fitW = minOf(maxWidth, maxHeight * aspect)
+                        val fitH = fitW / aspect
+                        LiveFrame(
+                            frame = frame,
+                            width = fitW,
+                            height = fitH,
+                            scale = 1f,
+                            panX = 0f,
+                            panY = 0f,
+                            containerCenter = Offset(constraints.maxWidth / 2f, constraints.maxHeight / 2f),
+                            viewMode = false,
+                            naturalScroll = settings.naturalScroll,
+                            touchEnabled = mode == "existing",
+                            onTouch = { phase, slot, x, y -> NativeCore.sendTouch(phase, slot, x, y) },
+                            onTap = {},
+                            onLocalZoom = { _, _, _ -> },
+                            onLocalPan = { _, _ -> },
+                            onActivity = {},
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp),
+                    ) {
+                        DeckButton("FULL", onEnterFullscreen, height = 30.dp, width = 56.dp, active = true, compact = true)
+                    }
+                } else {
+                    EmptyState(
+                        connected = connected,
+                        onStartExisting = startExisting,
+                        onStartRemote = startRemote,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+            }
+            Column(
+                modifier = Modifier
+                    .weight(0.38f)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(CeVColors.SurfaceCard)
+                    .border(1.dp, CeVColors.Border, RoundedCornerShape(14.dp))
+                    .padding(10.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text("Desktop", style = MaterialTheme.typography.titleMedium, color = CeVColors.TextPrimary)
+                    StatusPill(connected, DisplayFrames.status, Modifier.weight(1f))
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    DeckButton("EXISTING", startExisting, Modifier.weight(1f), height = 36.dp, active = mode == "existing", compact = true)
+                    DeckButton("REMOTE", startRemote, Modifier.weight(1f), height = 36.dp, active = mode == "remote", compact = true)
+                    if (mode != null) {
+                        DeckButton("STOP", stop, Modifier.weight(0.75f), height = 36.dp, compact = true)
+                    }
+                }
+                if (mode != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        ModeBadge(mode)
+                        TelemetryBlock(
+                            rttMs,
+                            if (VideoStream.active) VideoStream.decodedFps else DisplayFrames.fps,
+                            horizontal = true,
+                        )
+                        InjectBadge(
+                            DisplayFrames.injectMs,
+                            DisplayFrames.queuedBytes,
+                            DisplayFrames.capDrop + DisplayFrames.encDrop + VideoStream.droppedFrames,
+                        )
+                    }
+                    OptionDropdownRow(
+                        fieldLabel = "SCREEN QUALITY",
+                        options = STREAM_PRESET_OPTIONS,
+                        selectedId = settings.streamPreset,
+                        onSelect = { onUpdateSettings(settings.copy(streamPreset = it)) },
+                        compact = true,
+                    )
+                    Text(
+                        text = "Active: ${findStreamPreset(DisplayFrames.profile).shortLabel} \u00b7 ${DisplayFrames.codec.uppercase(Locale.US)} / ${if (isUsbHost(hostAddress)) "USB TCP" else DisplayFrames.transport.uppercase(Locale.US)}" +
+                            if (VideoStream.bitrateKbps > 0) " \u00b7 ${VideoStream.bitrateKbps} kbps" else "",
+                        color = CeVColors.TextMuted,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+        }
+        return
+    }
+
     Column(Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 6.dp)) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1711,7 +2136,6 @@ fun DisplayScreen(
             Text("Desktop", style = MaterialTheme.typography.titleLarge, color = CeVColors.TextPrimary)
             StatusPill(connected, DisplayFrames.status, Modifier.weight(1f))
             if (mode != null) {
-                DeckButton("KEYS", { keysOpen = !keysOpen }, height = 40.dp, width = 60.dp, active = keysOpen)
                 DeckButton("FULL", onEnterFullscreen, height = 40.dp, width = 60.dp)
             }
         }
@@ -1720,6 +2144,16 @@ fun DisplayScreen(
             DeckButton("EXISTING", startExisting, Modifier.weight(1f), active = mode == "existing")
             DeckButton("REMOTE", startRemote, Modifier.weight(1f), active = mode == "remote")
             if (mode != null) DeckButton("STOP", stop, Modifier.weight(0.7f))
+        }
+        if (mode != null) {
+            Spacer(Modifier.height(6.dp))
+            OptionDropdownRow(
+                fieldLabel = "SCREEN QUALITY",
+                options = STREAM_PRESET_OPTIONS,
+                selectedId = settings.streamPreset,
+                onSelect = { onUpdateSettings(settings.copy(streamPreset = it)) },
+                compact = true,
+            )
         }
         Spacer(Modifier.height(8.dp))
         Box(
@@ -1755,18 +2189,6 @@ fun DisplayScreen(
                 onStartExisting = startExisting,
                 onStartRemote = startRemote,
                 modifier = Modifier.fillMaxSize(),
-            )
-        }
-        if (mode != null && keysOpen) {
-            Spacer(Modifier.height(8.dp))
-            KeysStrip(
-                input = input,
-                onInput = { input = it },
-                onSend = {
-                    val text = input
-                    input = ""
-                    for (chunk in text.chunked(40)) NativeCore.sendMacro("cev.display.input:" + chunk)
-                },
             )
         }
     }

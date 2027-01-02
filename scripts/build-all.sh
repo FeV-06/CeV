@@ -14,7 +14,7 @@ cd "$ROOT/android"
 ./gradlew assembleRelease --no-daemon
 
 VERSION="$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' "$ROOT/android/app/build.gradle.kts" | head -n1)"
-VERSION="${VERSION:-0.2.0}"
+VERSION="${VERSION:-1.0.0}"
 
 mkdir -p "$ROOT/dist"
 cp "$ROOT/android/app/build/outputs/apk/release/app-release.apk" "$ROOT/dist/CeV-${VERSION}.apk"

@@ -212,6 +212,37 @@ object CeVIcons {
         }
     }
 
+    val Monitor: ImageVector by lazy {
+        icon("Monitor") {
+            path(fill = fill) {
+                moveTo(20f, 3f)
+                horizontalLineTo(4f)
+                curveToRelative(-1.1f, 0f, -2f, 0.9f, -2f, 2f)
+                verticalLineToRelative(11f)
+                curveToRelative(0f, 1.1f, 0.9f, 2f, 2f, 2f)
+                horizontalLineToRelative(6f)
+                verticalLineToRelative(2f)
+                horizontalLineTo(8f)
+                verticalLineToRelative(2f)
+                horizontalLineToRelative(8f)
+                verticalLineToRelative(-2f)
+                horizontalLineToRelative(-2f)
+                verticalLineToRelative(-2f)
+                horizontalLineToRelative(6f)
+                curveToRelative(1.1f, 0f, 2f, -0.9f, 2f, -2f)
+                verticalLineTo(5f)
+                curveToRelative(0f, -1.1f, -0.9f, -2f, -2f, -2f)
+                close()
+                moveTo(20f, 16f)
+                horizontalLineTo(4f)
+                verticalLineTo(5f)
+                horizontalLineToRelative(16f)
+                verticalLineToRelative(11f)
+                close()
+            }
+        }
+    }
+
     val GridView: ImageVector by lazy {
         icon("GridView") {
             path(fill = fill) {

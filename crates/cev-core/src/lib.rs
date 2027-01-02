@@ -13,7 +13,10 @@ use cev_proto::crypto::{
 };
 use cev_proto::keycode::android_keycode_to_evdev;
 use cev_proto::niri::NiriActionId;
-use cev_proto::wire::{DISCOVERY_MAGIC, Frame, MediaCmd, MouseButton, VIDEO_CHUNK_MAX, VIDEO_CODEC_H264};
+use cev_proto::wire::{
+    DISCOVERY_MAGIC, Frame, MediaCmd, MouseButton, VIDEO_CHUNK_MAX, VIDEO_CODEC_H264,
+    VIDEO_CODEC_HEVC,
+};
 use cev_proto::{DISCOVERY_PORT, MAX_PACKET_SIZE, PROTO_VERSION};
 use jni::EnvUnowned;
 use jni::errors::ThrowRuntimeExAndDefault;
@@ -309,7 +312,7 @@ static EVENT_CHANNEL: OnceLock<(mpsc::Sender<String>, Mutex<mpsc::Receiver<Strin
     OnceLock::new();
 static VIDEO_CHANNEL: OnceLock<(mpsc::SyncSender<VideoFrame>, Mutex<mpsc::Receiver<VideoFrame>>)> =
     OnceLock::new();
-static VIDEO_ASSEMBLER: OnceLock<Mutex<Option<VideoAssembler>>> = OnceLock::new();
+static VIDEO_ASSEMBLER: OnceLock<Mutex<Vec<VideoAssembler>>> = OnceLock::new();
 
 struct VideoFrame {
     seq: u32,
@@ -383,17 +386,56 @@ fn video_channel() -> &'static (mpsc::SyncSender<VideoFrame>, Mutex<mpsc::Receiv
     })
 }
 
-fn video_assembler() -> &'static Mutex<Option<VideoAssembler>> {
-    VIDEO_ASSEMBLER.get_or_init(|| Mutex::new(None))
+fn video_assembler() -> &'static Mutex<Vec<VideoAssembler>> {
+    VIDEO_ASSEMBLER.get_or_init(|| Mutex::new(Vec::with_capacity(3)))
 }
 
 fn clear_video_pipeline() {
     if let Ok(mut g) = video_assembler().lock() {
-        *g = None;
+        g.clear();
     }
     if let Ok(rx) = video_channel().1.lock() {
         while rx.try_recv().is_ok() {}
     }
+}
+
+/// Push one video chunk into the bounded 3-slot assembler ring (handles minor UDP reordering).
+fn push_video_chunk(
+    slots: &mut Vec<VideoAssembler>,
+    seq: u32,
+    flags: u8,
+    codec: u8,
+    chunk_index: u16,
+    chunk_count: u16,
+    payload: &[u8],
+) -> Option<VideoFrame> {
+    let idx = if let Some(pos) = slots.iter().position(|a| {
+        a.seq == seq && a.flags == flags && a.codec == codec && a.chunk_count == chunk_count
+    }) {
+        pos
+    } else {
+        if slots.len() >= 3 {
+            // Evict the oldest in-flight frame (wrapping u32 seq).
+            if let Some(oldest) = slots
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| (a.seq.wrapping_sub(b.seq) as i32).cmp(&0))
+                .map(|(i, _)| i)
+            {
+                slots.remove(oldest);
+            }
+        }
+        slots.push(VideoAssembler::new(seq, flags, codec, chunk_count));
+        slots.len() - 1
+    };
+    slots[idx].push(chunk_index, payload);
+    if slots[idx].complete() {
+        let mut done = slots.swap_remove(idx);
+        // Drop strictly older incomplete frames so stale partial frames never leak or finish late.
+        slots.retain(|a| (a.seq.wrapping_sub(seq) as i32) > 0);
+        return done.finish();
+    }
+    None
 }
 static PENDING_ACTIONS: OnceLock<Mutex<PendingQueue>> = OnceLock::new();
 static AUTO_QUEUE_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -664,7 +706,7 @@ impl ClientSession {
             } => {
                 if chunk_count == 0
                     || chunk_index >= chunk_count
-                    || codec != VIDEO_CODEC_H264
+                    || (codec != VIDEO_CODEC_H264 && codec != VIDEO_CODEC_HEVC)
                     || payload.len() > VIDEO_CHUNK_MAX
                 {
                     return;
@@ -672,24 +714,10 @@ impl ClientSession {
                 let Ok(mut g) = video_assembler().lock() else {
                     return;
                 };
-                let mut assembler = match g.take() {
-                    Some(a)
-                        if a.seq == seq
-                            && a.flags == flags
-                            && a.codec == codec
-                            && a.chunk_count == chunk_count =>
-                    {
-                        a
-                    }
-                    _ => VideoAssembler::new(seq, flags, codec, chunk_count),
-                };
-                assembler.push(chunk_index, payload);
-                if assembler.complete() {
-                    if let Some(frame) = assembler.finish() {
-                        let _ = video_channel().0.try_send(frame);
-                    }
-                } else {
-                    *g = Some(assembler);
+                if let Some(frame) =
+                    push_video_chunk(&mut g, seq, flags, codec, chunk_index, chunk_count, payload)
+                {
+                    let _ = video_channel().0.try_send(frame);
                 }
             }
             _ => {}
@@ -853,6 +881,14 @@ fn enable_tcp_keepalive(stream: &TcpStream) {
             &user_timeout_ms as *const _ as *const libc::c_void,
             len,
         );
+        let tos: libc::c_int = 0x10; // IPTOS_LOWDELAY
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_IP,
+            libc::IP_TOS,
+            &tos as *const _ as *const libc::c_void,
+            len,
+        );
     }
 }
 
@@ -874,7 +910,7 @@ fn connect_internal(
         .next()
         .ok_or_else(|| format!("no address for {addr_str}"))?;
 
-    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_millis(1500))
         .map_err(|e| format!("TCP connect {addr}: {e}"))?;
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(4)));
@@ -949,6 +985,14 @@ fn connect_internal(
                         libc::IPPROTO_IP,
                         libc::IP_TOS,
                         &tos as *const _ as *const libc::c_void,
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                    let rcvbuf: libc::c_int = 1_048_576; // 1 MB for bursty UDP video chunks
+                    libc::setsockopt(
+                        u.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_RCVBUF,
+                        &rcvbuf as *const _ as *const libc::c_void,
                         std::mem::size_of::<libc::c_int>() as libc::socklen_t,
                     );
                 }
@@ -1969,28 +2013,27 @@ mod tests {
     }
 
     #[test]
-    fn video_chunks_reassemble_in_order_and_reset_on_new_seq() {
-        let mut a = VideoAssembler::new(9, 1, VIDEO_CODEC_H264, 3);
-        a.push(2, &[3, 4]);
-        assert!(!a.complete());
-        a.push(0, &[1]);
-        a.push(1, &[2]);
-        assert!(a.complete());
-        let frame = a.finish().expect("complete frame");
-        assert_eq!(frame.seq, 9);
-        assert_eq!(frame.flags, 1);
-        assert_eq!(frame.data, vec![1, 2, 3, 4]);
+    fn video_chunks_reassemble_with_reordering() {
+        let mut slots = Vec::new();
+        assert!(push_video_chunk(&mut slots, 9, 1, VIDEO_CODEC_H264, 2, 3, &[3, 4]).is_none());
+        // Packet 0 of frame 10 arrives before frame 9 finishes (UDP reorder).
+        assert!(push_video_chunk(&mut slots, 10, 0, VIDEO_CODEC_H264, 0, 2, &[7]).is_none());
+        assert!(push_video_chunk(&mut slots, 9, 1, VIDEO_CODEC_H264, 0, 3, &[1]).is_none());
+        let f9 = push_video_chunk(&mut slots, 9, 1, VIDEO_CODEC_H264, 1, 3, &[2])
+            .expect("frame 9 complete");
+        assert_eq!(f9.seq, 9);
+        assert_eq!(f9.flags, 1);
+        assert_eq!(f9.data, vec![1, 2, 3, 4]);
+        // Frame 10 survived the reorder and completes cleanly.
+        let f10 = push_video_chunk(&mut slots, 10, 0, VIDEO_CODEC_H264, 1, 2, &[8])
+            .expect("frame 10 complete");
+        assert_eq!(f10.seq, 10);
+        assert_eq!(f10.data, vec![7, 8]);
+        assert!(slots.is_empty());
 
-        // A different seq drops the partial old access unit.
-        let mut b = VideoAssembler::new(10, 0, VIDEO_CODEC_H264, 2);
-        b.push(1, &[9]);
-        let mut g = Some(b);
-        let mut next = match g.take() {
-            Some(old) if old.seq == 11 => old,
-            _ => VideoAssembler::new(11, 0, VIDEO_CODEC_H264, 2),
-        };
-        next.push(0, &[7]);
-        next.push(1, &[8]);
-        assert_eq!(next.finish().unwrap().data, vec![7, 8]);
+        // Completing a newer frame evicts strictly older incomplete frames.
+        assert!(push_video_chunk(&mut slots, 11, 0, VIDEO_CODEC_HEVC, 0, 2, &[1]).is_none());
+        assert!(push_video_chunk(&mut slots, 12, 0, VIDEO_CODEC_HEVC, 0, 1, &[9]).is_some());
+        assert!(slots.is_empty());
     }
 }

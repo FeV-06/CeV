@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use cev_proto::wire::{VIDEO_CODEC_H264, VIDEO_CODEC_HEVC};
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
@@ -19,11 +20,45 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+}
+
+impl VideoCodec {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "h264",
+            VideoCodec::Hevc => "hevc",
+        }
+    }
+
+    pub fn wire_id(self) -> u8 {
+        match self {
+            VideoCodec::H264 => VIDEO_CODEC_H264,
+            VideoCodec::Hevc => VIDEO_CODEC_HEVC,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct StreamOptions {
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    /// Maximum encoded output width (0 = native output resolution).
+    pub max_width: u32,
+    /// Keyframe interval in frames (0 = default fps / 2).
+    pub gop_frames: u32,
+    pub codec: VideoCodec,
+}
+
 /// One encoded access unit (Annex-B) produced by the encoder.
 #[derive(Clone)]
 pub struct EncodedFrame {
     pub seq: u32,
     pub keyframe: bool,
+    pub codec: VideoCodec,
     pub data: Vec<u8>,
 }
 
@@ -111,12 +146,18 @@ struct CaptureState {
     completed: u64,
     failures: u64,
     frame_tx: Option<SyncSender<Vec<u8>>>,
+    free_rx: Option<Receiver<Vec<u8>>>,
     stats: Arc<StreamStats>,
     error: Option<String>,
 }
 
 impl CaptureState {
-    fn new(slots: usize, frame_tx: Option<SyncSender<Vec<u8>>>, stats: Arc<StreamStats>) -> Self {
+    fn new(
+        slots: usize,
+        frame_tx: Option<SyncSender<Vec<u8>>>,
+        free_rx: Option<Receiver<Vec<u8>>>,
+        stats: Arc<StreamStats>,
+    ) -> Self {
         Self {
             manager: None,
             output: None,
@@ -134,6 +175,7 @@ impl CaptureState {
             completed: 0,
             failures: 0,
             frame_tx,
+            free_rx,
             stats,
             error: None,
         }
@@ -340,17 +382,32 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, usize> for Captur
             }
             Event::Ready { .. } => {
                 if let Some(region) = state.regions.get(*slot) {
-                    let bytes = region.slice().to_vec();
+                    let src = region.slice();
                     state.stats.captured.fetch_add(1, Ordering::Relaxed);
                     if let Some(tx) = state.frame_tx.as_ref() {
-                        match tx.try_send(bytes) {
-                            Ok(()) => {}
-                            Err(TrySendError::Full(_)) => {
+                        // Reuse a pre-allocated buffer from the pool; if the encoder is still busy
+                        // with all buffers, skip the copy entirely (zero heap alloc on drop).
+                        let recycled = state.free_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+                        match recycled {
+                            Some(mut buf) => {
+                                if buf.len() != src.len() {
+                                    buf.resize(src.len(), 0);
+                                }
+                                buf.copy_from_slice(src);
+                                match tx.try_send(buf) {
+                                    Ok(()) => {}
+                                    Err(TrySendError::Full(_)) => {
+                                        state.stats.capture_dropped.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(TrySendError::Disconnected(_)) => {
+                                        state.error = Some("encoder input closed".into());
+                                    }
+                                }
+                            }
+                            None if state.free_rx.is_some() => {
                                 state.stats.capture_dropped.fetch_add(1, Ordering::Relaxed);
                             }
-                            Err(TrySendError::Disconnected(_)) => {
-                                state.error = Some("encoder input closed".into());
-                            }
+                            None => {}
                         }
                     }
                 }
@@ -400,13 +457,14 @@ fn setup(
     timeout: Duration,
     slots: usize,
     frame_tx: Option<SyncSender<Vec<u8>>>,
+    free_rx: Option<Receiver<Vec<u8>>>,
     stats: Arc<StreamStats>,
 ) -> Result<(Connection, wayland_client::EventQueue<CaptureState>, CaptureState), String> {
     let connection = connect(display, runtime, timeout)?;
     let mut queue = connection.new_event_queue();
     let qh = queue.handle();
     connection.display().get_registry(&qh, ());
-    let mut state = CaptureState::new(slots, frame_tx, stats);
+    let mut state = CaptureState::new(slots, frame_tx, free_rx, stats);
     queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
     if state.manager.is_none() {
         return Err("screencopy unsupported".into());
@@ -421,10 +479,10 @@ fn setup(
 }
 
 /// One synchronous capture to learn the output size and validate the compositor path.
-fn probe(display: &str, runtime: &Path) -> Result<(u32, u32), String> {
+fn probe(display: &str, runtime: &Path) -> Result<(u32, u32, u32), String> {
     let stats = Arc::new(StreamStats::default());
     let (connection, mut queue, mut state) =
-        setup(display, runtime, Duration::from_secs(3), 1, None, stats)?;
+        setup(display, runtime, Duration::from_secs(3), 1, None, None, stats)?;
     let qh = queue.handle();
     let manager = state.manager.take().ok_or("screencopy unsupported")?;
     let output = state.output.clone().ok_or("no wayland output")?;
@@ -440,7 +498,7 @@ fn probe(display: &str, runtime: &Path) -> Result<(u32, u32), String> {
     if state.completed == 0 {
         return Err("screencopy probe timed out".into());
     }
-    Ok((state.width, state.height))
+    Ok((state.width, state.height, state.stride))
 }
 
 struct SpawnedEncoder {
@@ -449,15 +507,43 @@ struct SpawnedEncoder {
     stdout: std::process::ChildStdout,
 }
 
-fn spawn_encoder(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<SpawnedEncoder, String> {
-    let fps = fps.max(1);
-    let kbps = bitrate_kbps.max(500);
-    let bufsize = (kbps / 2).max(250);
-    // Short GOP so a receiver that dropped frames (backlog or loss) resumes at the next keyframe
-    // within ~0.25 s instead of waiting for the old fps/2 (0.5 s at 120 fps).
-    let gop = (fps / 4).max(1);
-    let mut command = Command::new("ffmpeg");
-    command.args([
+fn scaled_dimensions(src_w: u32, src_h: u32, max_width: u32) -> (u32, u32) {
+    if max_width == 0 || src_w <= max_width {
+        return (src_w, src_h);
+    }
+    let out_w = (max_width & !1).max(2);
+    let raw_h = ((src_h as u64 * out_w as u64) / src_w.max(1) as u64) as u32;
+    let out_h = (raw_h & !1).max(2);
+    (out_w, out_h)
+}
+
+fn spawn_encoder(
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+    opts: StreamOptions,
+) -> Result<SpawnedEncoder, String> {
+    let fps = opts.fps.max(1);
+    let kbps = opts.bitrate_kbps.max(500);
+    // Tight 2-frame VBV buffer prevents giant IDR micro-bursts over Tailscale's 1280-byte MTU
+    // while keeping frame quality smooth (empirically verified: I-frame ~2x P-frame).
+    let bufsize = ((kbps * 2) / fps).max(120);
+    let gop = if opts.gop_frames > 0 {
+        opts.gop_frames
+    } else {
+        (fps / 2).max(1)
+    };
+    let (encoder, bsf, format) = match opts.codec {
+        VideoCodec::H264 => ("h264_nvenc", "h264_metadata=aud=insert", "h264"),
+        VideoCodec::Hevc => ("hevc_nvenc", "hevc_metadata=aud=insert", "hevc"),
+    };
+    let src_size = format!("{src_w}x{src_h}");
+    let fps_s = fps.to_string();
+    let bitrate_s = format!("{kbps}k");
+    let bufsize_s = format!("{bufsize}k");
+    let gop_s = gop.to_string();
+    let mut args: Vec<String> = vec![
         "-hide_banner",
         "-loglevel",
         "error",
@@ -466,41 +552,68 @@ fn spawn_encoder(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result
         "-pix_fmt",
         "bgr0",
         "-s",
-        &format!("{width}x{height}"),
+        &src_size,
         "-r",
-        &fps.to_string(),
+        &fps_s,
         "-i",
         "pipe:0",
         "-an",
-        "-c:v",
-        "h264_nvenc",
-        "-preset",
-        "p1",
-        "-tune",
-        "ll",
-        "-rc",
-        "cbr",
-        "-b:v",
-        &format!("{kbps}k"),
-        "-maxrate",
-        &format!("{kbps}k"),
-        "-bufsize",
-        &format!("{bufsize}k"),
-        "-g",
-        &gop.to_string(),
-        "-bf",
-        "0",
-        "-zerolatency",
-        "1",
-        "-bsf:v",
-        "h264_metadata=aud=insert",
-        "-f",
-        "h264",
-        "-flush_packets",
-        "1",
-        "pipe:1",
-    ]);
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    if out_w != src_w || out_h != src_h {
+        args.push("-sws_flags".into());
+        args.push("fast_bilinear".into());
+        args.push("-vf".into());
+        args.push(format!("scale={out_w}:{out_h}:flags=fast_bilinear"));
+    }
+    args.extend(
+        [
+            "-c:v",
+            encoder,
+            "-preset",
+            "p1",
+            "-tune",
+            "ull",
+            "-rc",
+            "cbr",
+            "-b:v",
+            &bitrate_s,
+            "-maxrate",
+            &bitrate_s,
+            "-bufsize",
+            &bufsize_s,
+            "-g",
+            &gop_s,
+            "-bf",
+            "0",
+            "-zerolatency",
+            "1",
+            "-rc-lookahead",
+            "0",
+            "-delay",
+            "0",
+            "-forced-idr",
+            "1",
+            "-no-scenecut",
+            "1",
+            "-strict_gop",
+            "1",
+            "-bsf:v",
+            bsf,
+            "-f",
+            format,
+            "-flush_packets",
+            "1",
+            "pipe:1",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    let mut command = Command::new("ffmpeg");
     command
+        .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -525,8 +638,19 @@ fn kill_child(child: &Arc<Mutex<Option<Child>>>) {
     }
 }
 
-/// Positions of every AUD (NAL type 9) start code in `data`.
-fn aud_starts(data: &[u8]) -> Vec<usize> {
+fn nal_type(codec: VideoCodec, first_byte: u8) -> u8 {
+    match codec {
+        VideoCodec::H264 => first_byte & 0x1f,
+        VideoCodec::Hevc => (first_byte >> 1) & 0x3f,
+    }
+}
+
+/// Positions of every AUD start code (H.264 type 9 / HEVC type 35) in `data`.
+fn aud_starts(data: &[u8], codec: VideoCodec) -> Vec<usize> {
+    let aud_type = match codec {
+        VideoCodec::H264 => 9,
+        VideoCodec::Hevc => 35,
+    };
     let mut starts = Vec::new();
     let mut i = 0;
     while i + 3 < data.len() {
@@ -542,7 +666,7 @@ fn aud_starts(data: &[u8]) -> Vec<usize> {
         if nal_pos >= data.len() {
             break;
         }
-        if (data[nal_pos] & 0x1f) == 9 {
+        if nal_type(codec, data[nal_pos]) == aud_type {
             starts.push(i);
         }
         i = nal_pos + 1;
@@ -550,9 +674,9 @@ fn aud_starts(data: &[u8]) -> Vec<usize> {
     starts
 }
 
-/// Extract every complete access unit from `pending`, splitting on AUD NAL units (type 9).
-fn split_access_units(pending: &mut Vec<u8>, eof: bool) -> Vec<Vec<u8>> {
-    let starts = aud_starts(pending);
+/// Extract every complete access unit from `pending`, splitting on AUD NAL units.
+fn split_access_units(pending: &mut Vec<u8>, codec: VideoCodec, eof: bool) -> Vec<Vec<u8>> {
+    let starts = aud_starts(pending, codec);
     let mut out = Vec::new();
     if starts.is_empty() {
         if eof && !pending.is_empty() {
@@ -574,7 +698,7 @@ fn split_access_units(pending: &mut Vec<u8>, eof: bool) -> Vec<Vec<u8>> {
     out
 }
 
-fn is_keyframe(access_unit: &[u8]) -> bool {
+fn is_keyframe(access_unit: &[u8], codec: VideoCodec) -> bool {
     let mut i = 0;
     while i + 3 < access_unit.len() {
         let (_, nal_pos) = if access_unit[i] == 0
@@ -592,8 +716,12 @@ fn is_keyframe(access_unit: &[u8]) -> bool {
         if nal_pos >= access_unit.len() {
             break;
         }
-        let kind = access_unit[nal_pos] & 0x1f;
-        if kind == 5 || kind == 7 {
+        let kind = nal_type(codec, access_unit[nal_pos]);
+        let key = match codec {
+            VideoCodec::H264 => kind == 5 || kind == 7,
+            VideoCodec::Hevc => matches!(kind, 16..=21 | 32),
+        };
+        if key {
             return true;
         }
         i = nal_pos + 1;
@@ -606,6 +734,7 @@ pub struct VideoStream {
     pub height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    pub codec: VideoCodec,
     pub display: String,
     frames: Receiver<EncodedFrame>,
     stop: Arc<AtomicBool>,
@@ -620,14 +749,16 @@ impl VideoStream {
     pub fn start(
         display: &str,
         runtime: &Path,
-        fps: u32,
-        bitrate_kbps: u32,
+        mut opts: StreamOptions,
     ) -> Result<Self, String> {
-        let fps = fps.clamp(15, 144);
-        let bitrate_kbps = bitrate_kbps.max(500);
-        let (width, height) = probe(display, runtime)?;
+        let fps = opts.fps.clamp(15, 144);
+        let bitrate_kbps = opts.bitrate_kbps.max(500);
+        opts.fps = fps;
+        opts.bitrate_kbps = bitrate_kbps;
+        let (src_w, src_h, stride) = probe(display, runtime)?;
+        let (out_w, out_h) = scaled_dimensions(src_w, src_h, opts.max_width);
         let stats = Arc::new(StreamStats::default());
-        let encoder = spawn_encoder(width, height, fps, bitrate_kbps)?;
+        let encoder = spawn_encoder(src_w, src_h, out_w, out_h, opts)?;
         let SpawnedEncoder {
             child,
             stdin,
@@ -635,12 +766,19 @@ impl VideoStream {
         } = encoder;
         let stop = Arc::new(AtomicBool::new(false));
         let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let (raw_tx, raw_rx) = sync_channel::<Vec<u8>>(2);
+        let frame_bytes = (stride as usize).saturating_mul(src_h as usize);
+        let pool_depth = 3usize;
+        let (raw_tx, raw_rx) = sync_channel::<Vec<u8>>(pool_depth);
+        let (free_tx, free_rx) = sync_channel::<Vec<u8>>(pool_depth);
+        for _ in 0..pool_depth {
+            let _ = free_tx.try_send(vec![0u8; frame_bytes]);
+        }
         let (au_tx, au_rx) = sync_channel::<EncodedFrame>(8);
+        let codec = opts.codec;
 
         let mut handles = Vec::new();
 
-        // Capture thread: pipelined wlr-screencopy into raw frame channel.
+        // Capture thread: pipelined wlr-screencopy into recycled raw frame pool.
         {
             let display = display.to_owned();
             let runtime = runtime.to_path_buf();
@@ -656,6 +794,7 @@ impl VideoStream {
                         Duration::from_millis(2),
                         3,
                         Some(raw_tx),
+                        Some(free_rx),
                         stats.clone(),
                     )?;
                     let qh = queue.handle();
@@ -737,7 +876,7 @@ impl VideoStream {
             }));
         }
 
-        // Writer thread: raw frames into ffmpeg stdin.
+        // Writer thread: raw frames into ffmpeg stdin, then return buffer to pool.
         {
             let stop = stop.clone();
             handles.push(std::thread::spawn(move || {
@@ -745,7 +884,9 @@ impl VideoStream {
                 while !stop.load(Ordering::Relaxed) {
                     match raw_rx.recv_timeout(Duration::from_millis(100)) {
                         Ok(frame) => {
-                            if stdin.write_all(&frame).is_err() {
+                            let ok = stdin.write_all(&frame).is_ok();
+                            let _ = free_tx.try_send(frame);
+                            if !ok {
                                 break;
                             }
                         }
@@ -784,8 +925,8 @@ impl VideoStream {
                             break;
                         }
                     }
-                    for au in split_access_units(&mut pending, false) {
-                        if send_access_unit(&au, &mut seq, &au_tx, &stats) {
+                    for au in split_access_units(&mut pending, codec, false) {
+                        if send_access_unit(&au, codec, &mut seq, &au_tx, &stats) {
                             // Receiver gone; stop reading.
                             stop.store(true, Ordering::Relaxed);
                             kill_child(&child);
@@ -793,8 +934,8 @@ impl VideoStream {
                         }
                     }
                 }
-                for au in split_access_units(&mut pending, true) {
-                    if send_access_unit(&au, &mut seq, &au_tx, &stats) {
+                for au in split_access_units(&mut pending, codec, true) {
+                    if send_access_unit(&au, codec, &mut seq, &au_tx, &stats) {
                         break;
                     }
                 }
@@ -811,10 +952,11 @@ impl VideoStream {
         }
 
         Ok(Self {
-            width,
-            height,
+            width: out_w,
+            height: out_h,
             fps,
             bitrate_kbps,
+            codec,
             display: display.to_owned(),
             frames: au_rx,
             stop,
@@ -853,6 +995,7 @@ impl VideoStream {
 /// Returns true when the consumer side is gone and reading should stop.
 fn send_access_unit(
     au: &[u8],
+    codec: VideoCodec,
     seq: &mut u32,
     tx: &SyncSender<EncodedFrame>,
     stats: &Arc<StreamStats>,
@@ -860,12 +1003,13 @@ fn send_access_unit(
     if au.is_empty() {
         return false;
     }
-    let keyframe = is_keyframe(au);
+    let keyframe = is_keyframe(au, codec);
     let current = *seq;
     *seq = seq.wrapping_add(1);
     match tx.try_send(EncodedFrame {
         seq: current,
         keyframe,
+        codec,
         data: au.to_vec(),
     }) {
         Ok(()) => {
@@ -899,23 +1043,45 @@ mod tests {
     #[test]
     fn splits_access_units_on_aud() {
         let mut pending = Vec::new();
-        // Two AUs, each starting with a 4-byte AUD.
+        // Two H.264 AUs, each starting with a 4-byte AUD.
         pending.extend_from_slice(&[0, 0, 0, 1, 0x09, 0xf0, 0, 0, 0, 1, 0x67, 0x42]);
         pending.extend_from_slice(&[0, 0, 0, 1, 0x09, 0xf0, 0, 0, 0, 1, 0x65, 0x88]);
-        let units = split_access_units(&mut pending, false);
+        let units = split_access_units(&mut pending, VideoCodec::H264, false);
         assert_eq!(units.len(), 1);
-        assert!(is_keyframe(&units[0]));
+        assert!(is_keyframe(&units[0], VideoCodec::H264));
         assert_eq!(pending.len(), 12);
-        let tail = split_access_units(&mut pending, true);
+        let tail = split_access_units(&mut pending, VideoCodec::H264, true);
         assert_eq!(tail.len(), 1);
-        assert!(is_keyframe(&tail[0]));
+        assert!(is_keyframe(&tail[0], VideoCodec::H264));
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn splits_hevc_and_detects_keyframe() {
+        let mut pending = Vec::new();
+        // HEVC AUD (35 -> 0x46), VPS (32 -> 0x40), IDR_W_RADL (19 -> 0x26), TRAIL_R (1 -> 0x02)
+        pending.extend_from_slice(&[0, 0, 0, 1, 0x46, 0x01, 0x50, 0, 0, 0, 1, 0x40, 0x01]);
+        pending.extend_from_slice(&[0, 0, 0, 1, 0x46, 0x01, 0x50, 0, 0, 0, 1, 0x02, 0x01]);
+        let units = split_access_units(&mut pending, VideoCodec::Hevc, false);
+        assert_eq!(units.len(), 1);
+        assert!(is_keyframe(&units[0], VideoCodec::Hevc));
+        let tail = split_access_units(&mut pending, VideoCodec::Hevc, true);
+        assert_eq!(tail.len(), 1);
+        assert!(!is_keyframe(&tail[0], VideoCodec::Hevc));
+    }
+
+    #[test]
+    fn scaled_dimensions_preserves_even_aspect() {
+        assert_eq!(scaled_dimensions(2560, 1440, 0), (2560, 1440));
+        assert_eq!(scaled_dimensions(2560, 1440, 1600), (1600, 900));
+        assert_eq!(scaled_dimensions(2560, 1440, 1280), (1280, 720));
+        assert_eq!(scaled_dimensions(1280, 720, 1920), (1280, 720));
     }
 
     #[test]
     fn detects_non_keyframe_au() {
         let au = [0, 0, 0, 1, 0x09, 0xf0, 0, 0, 0, 1, 0x41, 0x9a];
-        assert!(!is_keyframe(&au));
+        assert!(!is_keyframe(&au, VideoCodec::H264));
     }
 
     #[test]
@@ -925,7 +1091,18 @@ mod tests {
         let runtime = PathBuf::from(
             std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".into()),
         );
-        let mut stream = VideoStream::start(&display, &runtime, 120, 12_000).expect("stream start");
+        let mut stream = VideoStream::start(
+            &display,
+            &runtime,
+            StreamOptions {
+                fps: 120,
+                bitrate_kbps: 12_000,
+                max_width: 0,
+                gop_frames: 60,
+                codec: VideoCodec::H264,
+            },
+        )
+        .expect("stream start");
         let started = Instant::now();
         let mut frames: u64 = 0;
         let mut keyframes: u64 = 0;

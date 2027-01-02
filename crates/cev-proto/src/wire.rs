@@ -130,7 +130,7 @@ pub enum Frame<'a> {
         y: u16,
     },
     /// Server -> Client chunk of one encoded video access unit (Annex-B).
-    /// `flags` bit0 = keyframe; `codec` 0 = H.264 Annex-B.
+    /// `flags` bit0 = keyframe; `codec` 0 = H.264 Annex-B, 1 = HEVC Annex-B.
     VideoChunk {
         seq: u32,
         flags: u8,
@@ -141,10 +141,15 @@ pub enum Frame<'a> {
     },
 }
 
-/// Maximum video payload carried in a single `VideoChunk` frame (wire frame limit is u16).
+/// Maximum video payload carried in a single TCP `VideoChunk` frame (wire frame limit is u16).
 pub const VIDEO_CHUNK_MAX: usize = 60_000;
+/// Maximum video payload carried in a single UDP `VideoChunk` datagram.
+/// Sized to stay strictly under Tailscale's 1280-byte MTU after inner IP/UDP, CeV 0xC2 AEAD
+/// (14B header + 16B tag), and VideoChunk header (13B) with headroom (1152 + 71 = 1223 < 1280).
+pub const VIDEO_UDP_CHUNK_MAX: usize = 1152;
 pub const VIDEO_FLAG_KEYFRAME: u8 = 0x01;
 pub const VIDEO_CODEC_H264: u8 = 0;
+pub const VIDEO_CODEC_HEVC: u8 = 1;
 
 impl<'a> Frame<'a> {
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, WireError> {

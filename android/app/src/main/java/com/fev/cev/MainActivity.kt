@@ -393,12 +393,16 @@ private fun CeVRoot(activity: MainActivity) {
         NativeCore.nativeSetAutoQueue(true)
         return try {
             val clientName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
-            val candidates = buildList {
+            val rawCandidates = buildList {
                 add(host.host)
                 for (fb in host.fallbackHosts) {
                     if (fb != host.host && fb !in this) add(fb)
                 }
             }
+            // Always try LAN (same-subnet non-VPN first, then other private RFC1918)
+            // before falling back to Tailscale (100.64.0.0/10), even if a prior session
+            // connected via Tailscale.
+            val candidates = com.fev.cev.data.orderHostCandidates(rawCandidates, context)
             var lastErr = "Connect failed"
             for (candIp in candidates) {
                 val candTcpOnly = if (candIp == host.host) host.tcpOnly else (candIp == "127.0.0.1")
@@ -408,22 +412,25 @@ private fun CeVRoot(activity: MainActivity) {
                 val obj = runCatching { cevJson.parseToJsonElement(resRaw).jsonObject }.getOrNull()
                 val ok = obj?.get("ok")?.jsonPrimitive?.content == "true"
                 if (ok) {
-                    val workingHost = if (candIp == host.host) {
-                        host
-                    } else {
-                        host.copy(
-                            host = candIp,
-                            tcpOnly = candTcpOnly,
-                            fallbackHosts = candidates.filter { it != candIp },
-                        )
-                    }
+                    // Keep activeHost.host as the actually connected IP (so DisplayScreen sees
+                    // LAN vs Tailscale accurately), and preserve LAN-first order on saved prefs.
+                    val workingHost = host.copy(
+                        host = candIp,
+                        tcpOnly = candTcpOnly,
+                        fallbackHosts = candidates.filter { it != candIp },
+                    )
+                    val savedOrderHost = host.copy(
+                        host = candidates.first(),
+                        tcpOnly = if (candidates.first() == host.host) host.tcpOnly else (candidates.first() == "127.0.0.1"),
+                        fallbackHosts = candidates.drop(1),
+                    )
                     activeHost = workingHost
                     isConnected = true
                     connectedHostId = workingHost.id
                     activeHostLabel = workingHost.name
                     transportLabel = if (workingHost.tcpOnly) "USB TCP" else "UDP+TCP"
-                    prefs.saveLastHostId(workingHost.id)
-                    prefs.saveLastHost(workingHost)
+                    prefs.saveLastHostId(savedOrderHost.id)
+                    prefs.saveLastHost(savedOrderHost)
                     showConnectSheet = false
                     NativeCore.notifyUserActivity()
                     if (!isForeground) {
@@ -860,10 +867,12 @@ private fun CeVRoot(activity: MainActivity) {
                             )
                         }
 
-                        WorkspaceStrip(
-                            telemetry = telemetry,
-                            haptics = settings.hapticsEnabled,
-                        )
+                        if (!(isLandscape && activeTab == CeVTab.DISPLAY)) {
+                            WorkspaceStrip(
+                                telemetry = telemetry,
+                                haptics = settings.hapticsEnabled,
+                            )
+                        }
                     }
                 },
                 bottomBar = {
@@ -911,7 +920,7 @@ private fun CeVRoot(activity: MainActivity) {
                             }
                             TabPill(
                                 label = "Screen",
-                                icon = CeVIcons.GridView,
+                                icon = CeVIcons.Monitor,
                                 selected = activeTab == CeVTab.DISPLAY,
                                 compact = isLandscape,
                                 modifier = Modifier.weight(1f),
@@ -966,6 +975,7 @@ private fun CeVRoot(activity: MainActivity) {
                             compositorLabel = telemetry.niriSnapshot.compositorLabel,
                             isHyprland = telemetry.niriSnapshot.isHyprland,
                             workspaces = telemetry.niriSnapshot.workspaces,
+                            hostAddress = activeHost?.host,
                         )
                         CeVTab.TRACKPAD -> TrackpadScreen(
                             couch = couch,
@@ -1026,6 +1036,8 @@ private fun CeVRoot(activity: MainActivity) {
                     activeHostId = connectedHostId ?: activeHost?.id,
                     activeHostLabel = activeHostLabel,
                     transportLabel = transportLabel,
+                    rttMs = telemetry.rttMs,
+                    compositorLabel = telemetry.niriSnapshot.compositorLabel,
                     connectError = connectError,
                     onConnectHost = ::connectTo,
                     onDisconnect = {
@@ -1041,6 +1053,9 @@ private fun CeVRoot(activity: MainActivity) {
                         telemetry.niriSnapshot = NiriSnapshot()
                         telemetry.mediaSnapshot = MediaSnapshot()
                         telemetry.activeWindowId = 0L
+                    },
+                    onOpenScreen = {
+                        activeTab = CeVTab.DISPLAY
                     },
                     onSaveHost = { h ->
                         val updated = (savedHosts.filterNot { it.id == h.id } + h)

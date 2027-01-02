@@ -216,6 +216,8 @@ fun TrackpadScreen(
     chromeAlpha: Float = 1f,
     chromeTopInset: Dp = 54.dp,
     imeShowTick: Int = 0,
+    imeZoomLabel: String? = null,
+    onCycleImeZoom: (() -> Unit)? = null,
     onImeInputKey: (Int, Int) -> Unit = { _, _ -> },
     onOverlayActivity: () -> Unit = {},
     modifier: Modifier = Modifier,
@@ -685,8 +687,8 @@ fun TrackpadScreen(
         }
         Box(modifier.fillMaxSize()) {
             if (imeVisible) {
-                // Live IME: no visible echo bar in the Screen tab — the hidden capture
-                // field still streams every key; only the right-edge modifier strip stays.
+                // Live IME: hidden capture field + thin floating live-echo pill above the keyboard,
+                // plus the right-edge modifier strip with optional 1-tap zoom cycle.
                 SystemImeBridgeBar(
                     mods = mods,
                     onModsChange = onModsChange,
@@ -698,7 +700,10 @@ fun TrackpadScreen(
                     bridge = keyBridge,
                     onInputKey = onImeInputKey,
                     barVisible = false,
-                    modifier = Modifier.align(Alignment.TopStart),
+                    compactEcho = true,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = imeInsetDp + 6.dp),
                 )
                 VerticalModStrip(
                     mods = mods,
@@ -707,44 +712,15 @@ fun TrackpadScreen(
                     onToggleIme = onToggleIme,
                     haptics = settings.hapticsEnabled,
                     bridge = keyBridge,
+                    zoomLabel = imeZoomLabel,
+                    onCycleZoom = onCycleImeZoom,
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .padding(end = 5.dp, bottom = imeInsetDp),
                 )
             } else if (chromeVisible) {
-                // Left-side island: couch status pills + notice
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(start = 8.dp, top = chromeTopInset)
-                        .widthIn(max = 340.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    if (couch != null) {
-                        Row(
-                            modifier = Modifier
-                                .graphicsLayer(alpha = chromeAlpha)
-                                .clip(RoundedCornerShape(9.dp))
-                                .background(Color.Black.copy(alpha = 0.55f))
-                                .border(
-                                    1.dp,
-                                    CeVColors.AmberStroke.copy(alpha = 0.55f),
-                                    RoundedCornerShape(9.dp),
-                                )
-                                .padding(horizontal = 4.dp, vertical = 3.dp),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            CouchTrayPills(couch, isConnected && isForeground, showLens = false)
-                        }
-                    }
-                    if (couch != null && !showTuning) {
-                        Box(Modifier.graphicsLayer(alpha = chromeAlpha)) {
-                            CouchTrayNotice(couch, isConnected && isForeground)
-                        }
-                    }
-                }
-                // Right-side island: tuning toggle + drawer
+                // Right-side island Row 2: [COUCH / %] + [TUNING] paired below the top-right controls
+                // (Option B — avoids colliding with the left corner's workspace chip row).
                 Column(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -752,7 +728,34 @@ fun TrackpadScreen(
                     horizontalAlignment = Alignment.End,
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Box(Modifier.graphicsLayer(alpha = chromeAlpha)) { TuningPill() }
+                    Row(
+                        modifier = Modifier
+                            .graphicsLayer(alpha = chromeAlpha)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .border(
+                                1.dp,
+                                CeVColors.AmberStroke.copy(alpha = 0.55f),
+                                RoundedCornerShape(9.dp),
+                            )
+                            .padding(horizontal = 4.dp, vertical = 3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (couch != null) {
+                            CouchTrayPills(couch, isConnected && isForeground, showLens = false)
+                        }
+                        TuningPill()
+                    }
+                    if (couch != null && !showTuning) {
+                        Box(
+                            Modifier
+                                .widthIn(max = 320.dp)
+                                .graphicsLayer(alpha = chromeAlpha),
+                        ) {
+                            CouchTrayNotice(couch, isConnected && isForeground)
+                        }
+                    }
                     if (showTuning) {
                         Box(
                             Modifier
@@ -775,6 +778,20 @@ fun TrackpadScreen(
                         .align(Alignment.CenterEnd)
                         .padding(end = 5.dp)
                         .graphicsLayer(alpha = chromeAlpha),
+                )
+            } else {
+                // Keep the modifier + keyboard strip docked in the 20:9 right margin even when HUD is hidden.
+                VerticalModStrip(
+                    mods = mods,
+                    onModsChange = onModsChange,
+                    imeVisible = false,
+                    onToggleIme = onToggleIme,
+                    haptics = settings.hapticsEnabled,
+                    bridge = keyBridge,
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 5.dp)
+                        .graphicsLayer(alpha = 0.45f),
                 )
             }
         }
@@ -806,7 +823,7 @@ fun TrackpadScreen(
 
                 if (!imeVisible) {
                     Column(
-                        modifier = Modifier.width(196.dp).fillMaxHeight(),
+                        modifier = Modifier.width(232.dp).fillMaxHeight(),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         StickyModBar(
@@ -1538,12 +1555,13 @@ private class TrackpadTouchView(context: Context) : View(context) {
                 emitState(fingers, isDragLock, "← COL RIGHT", null)
             }
         } else {
+            // Tablet-style drag: swipe up scrolls down to the workspace below; swipe down scrolls up.
             if (dy < 0) {
-                sink.niriAction(NiriActions.FOCUS_WORKSPACE_UP, 0, "")
-                emitState(fingers, isDragLock, "↑ WS UP", null)
-            } else {
                 sink.niriAction(NiriActions.FOCUS_WORKSPACE_DOWN, 0, "")
-                emitState(fingers, isDragLock, "↓ WS DOWN", null)
+                emitState(fingers, isDragLock, "↑ WS DOWN", null)
+            } else {
+                sink.niriAction(NiriActions.FOCUS_WORKSPACE_UP, 0, "")
+                emitState(fingers, isDragLock, "↓ WS UP", null)
             }
         }
     }

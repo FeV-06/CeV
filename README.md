@@ -8,7 +8,7 @@ CeV pairs a zero-allocation Rust binary protocol (`0xC2` ChaCha20-Poly1305 AEAD 
 
 ## Download
 
-Latest release: [v0.3.0](https://github.com/FeV-06/CeV/releases/tag/v0.3.0)
+Latest release: [v1.0.0](https://github.com/FeV-06/CeV/releases/tag/v1.0.0)
 
 ### One-command desktop install (Arch Linux)
 
@@ -18,9 +18,9 @@ On a fresh minimal Arch install (with a compositor session), run:
 curl -fsSL https://raw.githubusercontent.com/FeV-06/CeV/main/scripts/install-cevd.sh | bash
 ```
 
-The script installs runtime dependencies with `pacman`, sets up `/dev/uinput` udev rules and the `input` group, downloads the latest `cevd` release binary to `/usr/local/bin/cevd`, opens `firewalld`/`ufw` ports when a firewall is active, enables `cevd.service`, and prints the pairing QR/PIN. Options: `--version <tag>`, `--build` (from source), `--no-pair`, `--skip-deps`; see `scripts/install-cevd.sh --help`.
+The interactive TUI installer lets you pick your compositor (`niri`, `hyprland`, or both), install dependencies with `pacman`, set up `/dev/uinput` udev rules and the `input` group, download the latest `cevd` release binary (or build from source), open `firewalld`/`ufw` ports when active, enable `cevd.service`, and print the pairing QR/PIN. For security, privileged steps default to **manual mode** (exact copy-paste `sudo` commands verified after you run them), with an option to grant `sudo` mid-way. Options: `--compositor niri|hyprland|both|none`, `--sudo-mode ask|manual|auto`, `--version <tag>`, `--build`, `--user-install`, `--no-pair`, `--skip-deps`, `--skip-ffmpeg`, `--yes`.
 
-- **Android:** `CeV-0.3.0.apk` (arm64-v8a, Android 8.0+) from the release assets
+- **Android:** `CeV-1.0.0.apk` (arm64-v8a, Android 8.0+) from the release assets
 - **Linux desktop:** `cevd` binary from the release assets, or build with `./scripts/build-all.sh`
 
 ```bash
@@ -194,7 +194,7 @@ cevd setup --check
 Download the latest `CeV-*.apk` from **GitHub Releases** and install it on your Android phone (or install via ADB from a local build):
 
 ```bash
-adb install -r dist/CeV-0.2.0.apk
+adb install -r dist/CeV-1.0.0.apk
 ```
 
 ### 2. Complete the 4-Step Onboarding Wizard
@@ -315,7 +315,7 @@ Requires:
 
 Outputs:
 - `dist/cevd` — stripped Linux daemon binary
-- `dist/CeV-0.2.0.apk` — R8-minified `arm64-v8a` Android APK
+- `dist/CeV-1.0.0.apk` — R8-minified `arm64-v8a` Android APK
 
 ---
 

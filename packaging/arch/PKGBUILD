@@ -1,6 +1,6 @@
 # Maintainer: FeV
 pkgname=cev
-pkgver=0.2.0
+pkgver=1.0.0
 pkgrel=1
 pkgdesc="Ultra-low-latency remote trackpad, keyboard, gyro air-mouse, and Niri/Hyprland deck daemon"
 arch=('x86_64' 'aarch64')

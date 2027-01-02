@@ -43,4 +43,13 @@ class TypingViewportTest {
         assertTrue(kotlin.math.abs(target.x) <= 900f * (target.scale - 1f) / 2f)
         assertTrue(kotlin.math.abs(target.y) <= 500f * (target.scale - 1f) / 2f)
     }
+    @Test fun bottomFieldLiftsAboveLandscapeIme() {
+        val height = 500f
+        val ime = 280f
+        val visible = height - ime
+        val anchor = TypingViewport.Point(450f, 470f)
+        val target = typingTarget(anchor, 1000f, height, 900f, height, ime, preferredScale = 1.5f)!!
+        val screenY = height / 2f + target.y + target.scale * (anchor.y - height / 2f)
+        assertTrue("Expected anchor ($screenY) to sit above IME edge ($visible)", screenY < visible)
+    }
 }
