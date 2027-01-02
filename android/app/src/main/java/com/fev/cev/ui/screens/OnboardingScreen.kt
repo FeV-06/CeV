@@ -644,7 +644,7 @@ private fun StepDesktopSetup(
                 fontSize = 10.sp,
             )
             Text(
-                text = "AUR · SYSTEMD",
+                text = "TUI · SYSTEMD",
                 color = CeVColors.Amber,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
@@ -655,11 +655,11 @@ private fun StepDesktopSetup(
 
         TerminalCommandRow(
             index = "1",
-            title = "Install daemon from AUR",
-            subtitle = "Or use paru -S cev / pacseek",
-            command = "yay -S cev",
-            copied = copiedTag == "aur",
-            onCopy = { onCopy("aur", "yay -S cev") },
+            title = "One-click Arch installer (TUI)",
+            subtitle = "Supports Niri, Hyprland, and manual/guided sudo",
+            command = "curl -fsSL https://raw.githubusercontent.com/FeV-06/CeV/main/scripts/install-cevd.sh | bash",
+            copied = copiedTag == "install",
+            onCopy = { onCopy("install", "curl -fsSL https://raw.githubusercontent.com/FeV-06/CeV/main/scripts/install-cevd.sh | bash") },
         )
         HorizontalDivider(color = CeVColors.BorderSubtle)
         TerminalCommandRow(
@@ -874,7 +874,7 @@ private fun TerminalCommandRow(
                 )
                 .clickable(onClick = onCopy)
                 .padding(horizontal = 12.dp, vertical = 11.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -882,7 +882,9 @@ private fun TerminalCommandRow(
                 color = CeVColors.AmberGlow,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
-                fontSize = 13.sp,
+                fontSize = if (command.length > 32) 11.sp else 13.sp,
+                lineHeight = 16.sp,
+                modifier = Modifier.weight(1f),
             )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
